@@ -43,6 +43,13 @@ function summary(raw, max = 135) {
   const value = String(raw ?? "").replace(/\s+/g, " ").trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
+// Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
+function isCancelableUserPrompt(item) {
+  if (item?.type !== "user" || item.delivery !== "queue") return false;
+  const metadata = item.payload?.metadata;
+  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
+}
+
 function asMessage(item) {
   if (item.type === "user" || item.type === "synthetic") return item.payload?.text ?? "";
   return `[${item.type}]`;
@@ -133,15 +140,16 @@ function QueueView(ctx, props) {
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
   async function refreshInbox(ref = session()) {
-    if (!ref) return;
+    if (!ref || session()?.key !== ref.key) return;
     const id = ref.key;
     const seq = ++token;
     setLoading(true);
     try {
       const response = await ref.server.client.session.inbox.list({ sessionID: ref.id });
       if (seq !== token || session()?.key !== id) return;
-      setNative(Array.isArray(response) ? response : []);
-      setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key)));
+      if (!Array.isArray(response)) throw new Error("Invalid native inbox response");
+      setNative(response);
+      setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key && isCancelableUserPrompt(item))));
     } catch (err) {
       if (seq === token && session()?.key === id) error(err);
     } finally {
@@ -178,33 +186,39 @@ function QueueView(ctx, props) {
   }
   async function publish() {
     if (busy()) return;
-    const rows = current();
     const ref = session();
-    if (!ref || !rows.length) return;
-    const ok = await ctx.dialogs.confirm({
+    if (!ref) return;
+    const store = draftStore();
+    if (!store.ready()) return;
+    const rows = [...(store.value?.items ?? [])];
+    if (!rows.length) return;
+    setBusy(true);
+    let sent = 0;
+    try {
+      const ok = await ctx.dialogs.confirm({
       title: "Gerçek kuyruğa gönder",
       description: `${rows.length} mesaj ${ref.id} oturumuna sırayla eklenecek. İşlem başlayabilir ve model maliyeti oluşturabilir.`,
       confirm: "Kuyruğa aktar",
     });
-    if (!ok) return;
-    setBusy(true);
-    let sent = 0;
-    try {
+      if (!ok) return;
       while (sent < rows.length) {
         // Do not accidentally send into a different routed session.
         if (session()?.key !== ref.key) throw new Error("Oturum değişti; gönderim durduruldu.");
-        const currentRows = current();
-        if (currentRows[0] !== rows[sent]) throw new Error("Taslak gönderim sırasında değişti; gönderim durduruldu.");
+        const currentRows = [...(store.value?.items ?? [])];
+        if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error("Taslak gönderim sırasında değişti; gönderim durduruldu.");
         await ref.server.client.session.prompt({ sessionID: ref.id, text: rows[sent], delivery: "queue" });
         // Checkpoint after acceptance. A hard crash between these two calls may duplicate one item.
-        draftStore().set({ items: currentRows.slice(1) });
+        // Keep the original session's handle even when navigation happened during admission.
         sent += 1;
+        const latestRows = store.value?.items ?? [];
+        if (!store.ready() || latestRows.length !== currentRows.length || latestRows.some((value, index) => value !== currentRows[index])) throw new Error("Taslak gönderim sırasında değişti; gönderim durduruldu.");
+        await store.set({ items: currentRows.slice(1) });
         if (sent % 10 === 0) setStatus(`${sent}/${rows.length} mesaj kuyruğa eklendi…`);
       }
-      clearSelection();
+      if (session()?.key === ref.key) clearSelection();
       notice(`${sent} mesaj gerçek OpenCode kuyruğuna eklendi.`);
     } catch (err) { error(new Error(`${sent} mesaj aktarıldı. ${errorMessage(err)}`)); }
-    finally { setBusy(false); await refreshInbox(ref); }
+    finally { setBusy(false); await refreshInbox(); }
   }
 
   async function edit(index) {
@@ -249,21 +263,25 @@ function QueueView(ctx, props) {
     const ref = session();
     if (!ref) return;
     const selectedSet = new Set(pendingSelected());
-    const items = native().filter((item) => item.type === "user" && item.delivery === "queue" && (all || selectedSet.has(item.id)));
+    const items = native().filter((item) => isCancelableUserPrompt(item) && (all || selectedSet.has(item.id)));
     if (!items.length) return;
-    const ok = await ctx.dialogs.confirm({ title: "Gerçek kuyruğu temizle", description: `${items.length} bekleyen kullanıcı mesajı iptal edilecek. Çalışan görev durdurulmaz.`, confirm: "Mesajları iptal et", danger: true });
-    if (!ok) return;
     setBusy(true);
     let removed = 0;
     try {
+      const ok = await ctx.dialogs.confirm({ title: "Gerçek kuyruğu temizle", description: `${items.length} bekleyen kullanıcı mesajı iptal edilecek. Çalışan görev durdurulmaz.`, confirm: "Mesajları iptal et", danger: true });
+      if (!ok) return;
+      if (session()?.key !== ref.key) throw new Error("Oturum değişti; gönderim durduruldu.");
+      const live = await ref.server.client.session.inbox.list({ sessionID: ref.id });
+      const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
+        if (!cancelable.has(item.id)) continue;
         if (session()?.key !== ref.key) throw new Error("Oturum değişti.");
         await ref.server.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id });
         removed++;
       }
       notice(`${removed} bekleyen mesaj için iptal gönderildi.`);
     } catch (err) { error(new Error(`${removed} mesaj iptal edildi. ${errorMessage(err)}`)); }
-    finally { setBusy(false); setPendingSelected([]); await refreshInbox(ref); }
+    finally { setBusy(false); if (session()?.key === ref.key) setPendingSelected([]); await refreshInbox(); }
   }
 
   const root = element("div", "oqm-root");
@@ -394,7 +412,7 @@ function QueueView(ctx, props) {
     else if (!rows.length) nativeList.append(element("div", "oqm-item oqm-muted", "Bekleyen mesaj yok."));
     rows.forEach((row, i) => {
       const item = element("div", "oqm-item");
-      if (row.type === "user" && row.delivery === "queue") {
+      if (isCancelableUserPrompt(row)) {
         const check = input("checkbox", "", ""); check.checked = chosen.has(row.id); check.disabled = isBusy;
         check.setAttribute("aria-label", `Gerçek kuyruk #${i + 1} seç`);
         check.addEventListener("change", () => setPendingSelected((was) => check.checked ? [...new Set([...was, row.id])] : was.filter((id) => id !== row.id)));

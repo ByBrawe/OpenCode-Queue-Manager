@@ -6,7 +6,7 @@
 
 [**Türkçe rehber**](docs/tr/README.md) · [**20-language guide**](docs/languages/README.md) · [Installation](#installation) · [Examples](#examples) · [FAQ](#faq) · [Roadmap](#other-platforms-and-model-providers)
 
-> **Experimental:** OpenCode v2's Desktop GUI plugin SDK changes between releases. Automated mock tests pass, but actual OpenCode Desktop/TUI compatibility still requires testing. The install/update helper is already available on npm; future package updates are published automatically after tests pass. Published versions are listed at [npm](https://www.npmjs.com/package/@bybrawe/opencode-queue-manager).
+> **Experimental:** OpenCode v2's Desktop GUI plugin SDK changes between releases. Automated mock tests pass, but actual OpenCode Desktop/TUI compatibility still requires testing. The install/update helper is already available on npm; future package updates require an explicit release dispatch. Published versions are listed at [npm](https://www.npmjs.com/package/@bybrawe/opencode-queue-manager).
 
 ## Highlights
 
@@ -150,7 +150,7 @@ node bin/opencode-queue-manager.mjs doctor
 
 The `prepack` hook builds and tests the bundle. The npm package contains the two OpenCode plugin entries and the standalone installer binary. Read [CONTRIBUTING](CONTRIBUTING.md) and [platform adapters](docs/en/platform-adapters.md) before contributing.
 
-**npm publishing is automatic.** A merge to `main` runs [the release workflow](.github/workflows/publish-npm.yml): build/tests, npm registry version check, automatic patch version increase when needed, then tokenless npm Trusted Publishing (OIDC). No local `npm login`, `npm version`, or `npm publish` command is required. Keep GitHub Environment `npm` and the npm Trusted Publisher configured for `publish-npm.yml` with `npm publish` permission. A rerun of the same Git commit is skipped. See [release details](docs/en/releasing.md).
+**npm publishing is manual.** A maintainer may explicitly dispatch the [release workflow](.github/workflows/publish-npm.yml) on `main`. Pushes and pull requests do not trigger CI or publication. OIDC release configuration is unchanged. See [release details](docs/en/releasing.md).
 
 ## FAQ
 

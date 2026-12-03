@@ -20,4 +20,4 @@ Attach official API documentation for new coding-app host integrations. See [ada
 
 ## Release policy
 
-Merging relevant code changes to the main branch **automatically publishes** npm releases through GitHub Actions Trusted Publishing (OIDC), after successful tests. Do not commit changes without review: a merge can trigger a public release. See [release procedure](docs/en/releasing.md). MIT license applies.
+CI and npm releases require explicit workflow dispatch; pushing or merging does not run them. See [release procedure](docs/en/releasing.md). MIT license applies.

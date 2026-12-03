@@ -16,7 +16,7 @@ See the [official commands reference](https://opencode.ai/v2/docs/cli/commands) 
 
 ## Automatic plugin installer
 
-The installer is published on npm and updates are released automatically through GitHub Actions:
+The installer is published on npm and updates are released through an explicitly dispatched release workflow:
 
 ```sh
 npx @bybrawe/opencode-queue-manager install

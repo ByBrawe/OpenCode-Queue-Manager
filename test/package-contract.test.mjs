@@ -36,9 +36,10 @@ test('Desktop GUI uses the official OpenCode V2 Vite preset', async () => {
   assert.notEqual(bundle, await text('src/gui-experimental.mjs'));
 });
 
-test('automatic npm release workflow is restricted to main and uses OIDC', async () => {
+test('manual npm release workflow is restricted to main and uses OIDC', async () => {
   const workflow = await text('.github/workflows/publish-npm.yml');
-  assert.match(workflow, /push:\s*\n\s*branches: \[main\]/);
+  assert.match(workflow, /workflow_dispatch:/);
+  assert.doesNotMatch(workflow, /\n\s+push:/);
   assert.match(workflow, /id-token: write/);
   assert.match(workflow, /environment: npm/);
   assert.match(workflow, /node-version: "24"/);

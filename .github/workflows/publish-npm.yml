@@ -1,18 +1,6 @@
-name: Publish npm (automatic)
+name: Publish npm (manual)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "src/**"
-      - "bin/**"
-      - "dist/**"
-      - "scripts/**"
-      - "package.json"
-      - "README.md"
-      - "vite.config.mjs"
-      - "LICENSE"
-      - ".github/workflows/publish-npm.yml"
   workflow_dispatch:
 
 permissions:

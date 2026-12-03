@@ -36,6 +36,13 @@ function summary(raw, max = 135) {
   const value = String(raw ?? "").replace(/\s+/g, " ").trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
+// Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
+function isCancelableUserPrompt(item) {
+  if (item?.type !== "user" || item.delivery !== "queue") return false;
+  const metadata = item.payload?.metadata;
+  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
+}
+
 function asMessage(item) {
   if (item.type === "user" || item.type === "synthetic") return item.payload?.text ?? "";
   return `[${item.type}]`;
@@ -164,15 +171,16 @@ function QueueView(ctx, props) {
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
   async function refreshInbox(ref = session()) {
-    if (!ref) return;
+    if (!ref || session()?.key !== ref.key) return;
     const id = ref.key;
     const seq = ++token;
     setLoading(true);
     try {
       const response = await ref.server.client.session.inbox.list({ sessionID: ref.id });
       if (seq !== token || session()?.key !== id) return;
-      setNative(Array.isArray(response) ? response : []);
-      setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key)));
+      if (!Array.isArray(response)) throw new Error("Invalid native inbox response");
+      setNative(response);
+      setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key && isCancelableUserPrompt(item))));
     } catch (err) {
       if (seq === token && session()?.key === id) error(err);
     } finally {
@@ -213,33 +221,39 @@ function QueueView(ctx, props) {
   }
   async function publish() {
     if (busy()) return;
-    const rows = current();
     const ref = session();
-    if (!ref || !rows.length) return;
-    const ok = await ctx.dialogs.confirm({
+    if (!ref) return;
+    const store = draftStore();
+    if (!store.ready()) return;
+    const rows = [...(store.value?.items ?? [])];
+    if (!rows.length) return;
+    setBusy(true);
+    let sent = 0;
+    try {
+      const ok = await ctx.dialogs.confirm({
       title: t("sendAll"),
       description: `${rows.length} → ${ref.id}. ${t("sendSafety")}`,
       confirm: t("sendAll"),
     });
-    if (!ok) return;
-    setBusy(true);
-    let sent = 0;
-    try {
+      if (!ok) return;
       while (sent < rows.length) {
         // Do not accidentally send into a different routed session.
         if (session()?.key !== ref.key) throw new Error(t("error.sessionChanged"));
-        const currentRows = current();
-        if (currentRows[0] !== rows[sent]) throw new Error(t("error.draftsChanged"));
+        const currentRows = [...(store.value?.items ?? [])];
+        if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
         await ref.server.client.session.prompt({ sessionID: ref.id, text: rows[sent], delivery: "queue" });
         // Checkpoint after acceptance. A hard crash between these two calls may duplicate one item.
-        draftStore().set({ items: currentRows.slice(1) });
+        // Keep the original session's handle even when navigation happened during admission.
         sent += 1;
+        const latestRows = store.value?.items ?? [];
+        if (!store.ready() || latestRows.length !== currentRows.length || latestRows.some((value, index) => value !== currentRows[index])) throw new Error(t("error.draftsChanged"));
+        await store.set({ items: currentRows.slice(1) });
         if (sent % 10 === 0) setStatus(`${sent}/${rows.length} ${t("pendingWord")}…`);
       }
-      clearSelection();
+      if (session()?.key === ref.key) clearSelection();
       notice(`${sent} ${t("pendingWord")} ✓`);
     } catch (err) { error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
-    finally { setBusy(false); await refreshInbox(ref); }
+    finally { setBusy(false); await refreshInbox(); }
   }
 
   async function edit(index) {
@@ -351,25 +365,29 @@ function QueueView(ctx, props) {
     const ref = session();
     if (!ref) return;
     const selectedSet = new Set(pendingSelected());
-    const items = native().filter((item) => item.type === "user" && item.delivery === "queue" && (all || selectedSet.has(item.id)));
+    const items = native().filter((item) => isCancelableUserPrompt(item) && (all || selectedSet.has(item.id)));
     if (!items.length) return;
-    const ok = await ctx.dialogs.confirm({
+    setBusy(true);
+    let removed = 0;
+    try {
+      const ok = await ctx.dialogs.confirm({
       title: t(all ? "cancelAll" : "cancelSelected"),
       description: `${items.length}. ${t("cancelSafety")}`,
       confirm: t(all ? "cancelAll" : "cancelSelected"), danger: true,
     });
-    if (!ok) return;
-    setBusy(true);
-    let removed = 0;
-    try {
+      if (!ok) return;
+      if (session()?.key !== ref.key) throw new Error(t("error.sessionChanged"));
+      const live = await ref.server.client.session.inbox.list({ sessionID: ref.id });
+      const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
+        if (!cancelable.has(item.id)) continue;
         if (session()?.key !== ref.key) throw new Error(t("error.sessionShort"));
         await ref.server.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id });
         removed++;
       }
       notice(`${removed} ${t("pendingWord")} ×`);
     } catch (err) { error(new Error(`${removed} ${t("pendingWord")}. ${errorMessage(err)}`)); }
-    finally { setBusy(false); setPendingSelected([]); await refreshInbox(ref); }
+    finally { setBusy(false); if (session()?.key === ref.key) setPendingSelected([]); await refreshInbox(); }
   }
 
   const root = element("div", "oqm-root");
@@ -570,7 +588,7 @@ function QueueView(ctx, props) {
     else if (!rows.length) nativeList.append(element("div", "oqm-item oqm-muted", t("emptyNative")));
     rows.forEach((row, i) => {
       const item = element("div", "oqm-item");
-      if (row.type === "user" && row.delivery === "queue") {
+      if (isCancelableUserPrompt(row)) {
         const check = input("checkbox", "", ""); check.checked = chosen.has(row.id); check.disabled = isBusy;
         check.setAttribute("aria-label", `${t("native")} #${i + 1} ${t("selectedWord")}`);
         check.addEventListener("change", () => setPendingSelected((was) => check.checked ? [...new Set([...was, row.id])] : was.filter((id) => id !== row.id)));

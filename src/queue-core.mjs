@@ -80,3 +80,10 @@ export async function flushDrafts({ getNext, accept, dropAccepted }) {
     sent += 1;
   }
 }
+
+// Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
+export function isCancelableUserPrompt(item) {
+  if (item?.type !== "user" || item.delivery !== "queue") return false;
+  const metadata = item.payload?.metadata;
+  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
+}

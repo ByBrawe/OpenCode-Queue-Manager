@@ -11,6 +11,7 @@ import {
   deleteAt,
   editAt,
   flushDrafts,
+  isCancelableUserPrompt,
   moveAt,
   normalizeCount,
   parseMessageLines,
@@ -197,7 +198,8 @@ export default Plugin.define({
     }
 
     async function publishDrafts(id: string) {
-      const count = entries(id).length;
+      const snapshot = entries(id);
+      const count = snapshot.length;
       if (!count) return;
       const ok = await ctx.ui.dialog.confirm({
         title: "Publish to OpenCode native queue?",
@@ -206,22 +208,29 @@ export default Plugin.define({
       });
       if (!ok) return;
       let sent = 0;
+      let accepted = 0;
       try {
         sent = await flushDrafts({
-          getNext: () => entries(id)[0],
+          getNext: () => {
+            if (sessionID() !== id) throw new Error("Session changed; publish stopped.");
+            const rows = entries(id);
+            if (rows.length !== snapshot.length - accepted || rows.some((value, index) => value !== snapshot[accepted + index])) throw new Error("Concurrent draft change detected; inspect drafts before retrying.");
+            return snapshot[accepted];
+          },
           accept: async (text) => {
             await ctx.client.session.prompt({ sessionID: id, text, delivery: "queue" });
+            accepted += 1;
           },
           dropAccepted: async (text) => {
             await updateDrafts((state) => {
               const row = state.sessions[id] ?? [];
-              if (row[0] !== text) throw new Error("Concurrent draft change detected; inspect drafts before retrying.");
+              if (row[0] !== text || row.length !== snapshot.length - accepted + 1 || row.some((value, index) => value !== snapshot[accepted - 1 + index])) throw new Error("Concurrent draft change detected; inspect drafts before retrying.");
               row.shift();
             });
           },
         });
       } catch (error) {
-        message("Partial publish", `${count - entries(id).length} admitted, ${entries(id).length} still in drafts.`);
+        message("Partial publish", `${accepted} admitted, ${entries(id).length} still in drafts. Review the native inbox before retrying.`);
         await reportError(error);
         return;
       }
@@ -244,6 +253,10 @@ export default Plugin.define({
         if (!selection || selection === "back") return;
         const item = all.find((row) => row.id === selection);
         if (!item) continue;
+        if (!isCancelableUserPrompt(item)) {
+          await ctx.ui.dialog.alert({ title: "Read-only pending item", message: "Only ordinary queued user prompts can be cancelled; Goal, Loop and host-owned items are protected." });
+          continue;
+        }
         const decision = await choose(`Pending item (${item.type})`, [
           { title: "Cancel this pending item", value: "cancel" },
           { title: "Back", value: "back" },
@@ -256,6 +269,9 @@ export default Plugin.define({
         });
         if (confirmed) {
           try {
+            if (sessionID() !== id) return;
+            const live = await ctx.client.session.inbox.list({ sessionID: id });
+            if (!live.some((row) => row.id === item.id && isCancelableUserPrompt(row))) continue;
             await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id });
             await ctx.data.session.pending.sync(id);
           } catch (error) {
@@ -267,7 +283,7 @@ export default Plugin.define({
 
     async function clearNativeUserPrompts(id: string) {
       const all = await ctx.client.session.inbox.list({ sessionID: id });
-      const pending = all.filter((item) => item.type === "user" && item.delivery === "queue");
+      const pending = all.filter(isCancelableUserPrompt);
       if (!pending.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No queued user prompts to cancel." });
       const ok = await ctx.ui.dialog.confirm({
         title: "Cancel ALL native queued user prompts?",
@@ -277,7 +293,12 @@ export default Plugin.define({
       if (!ok) return;
       let done = 0;
       try {
+        if (sessionID() !== id) return;
+        const live = await ctx.client.session.inbox.list({ sessionID: id });
+        const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
         for (const item of pending) {
+          if (sessionID() !== id) break;
+          if (!cancelable.has(item.id)) continue;
           await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id });
           done += 1;
         }
@@ -289,11 +310,15 @@ export default Plugin.define({
       }
     }
 
+    let managerOpen = false;
     async function openManager() {
+      if (managerOpen) return;
       const id = sessionID();
       if (!id) return ctx.ui.dialog.alert({ title: "Queue Manager", message: "Open a session in the OpenCode v2 terminal UI first, then run /qm." });
+      managerOpen = true;
       try {
         for (;;) {
+          if (sessionID() !== id) return;
           const draftCount = entries(id).length;
           const pendingCount = (await ctx.client.session.inbox.list({ sessionID: id })).length;
           const item = await choose(`Queue Manager | ${draftCount} drafts | ${pendingCount} native pending`, [
@@ -308,7 +333,7 @@ export default Plugin.define({
             { title: "Clear native queued user prompts", value: "clear-native" },
             { title: "Close", value: "exit" },
           ]);
-          if (!item || item === "exit") return;
+          if (!item || item === "exit" || sessionID() !== id) return;
           if (item === "repeat") await createRepeated(id);
           if (item === "one") await addOne(id);
           if (item === "import") await importFile(id);
@@ -321,6 +346,8 @@ export default Plugin.define({
         }
       } catch (error) {
         await reportError(error);
+      } finally {
+        managerOpen = false;
       }
     }
 

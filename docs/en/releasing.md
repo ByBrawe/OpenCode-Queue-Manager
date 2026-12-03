@@ -1,6 +1,6 @@
-# Automatic npm publication
+# Maintainer-triggered npm publication
 
-No manual `npm publish` is required. GitHub Actions `.github/workflows/publish-npm.yml` handles npm releases on eligible `main` branch updates.
+No manual `npm publish` is required. GitHub Actions `.github/workflows/publish-npm.yml` handles npm releases only when explicitly dispatched on `main`. CI is also manual-only.
 
 ## One-time settings
 
@@ -10,7 +10,7 @@ No manual `npm publish` is required. GitHub Actions `.github/workflows/publish-n
 
 ## Publishing rules
 
-1. Source code or package files change on `main` (or the workflow is manually dispatched).
+1. A maintainer manually dispatches the publish workflow on `main`.
 2. GitHub Actions installs dependencies, builds and tests the package with `npm run verify`. Failure stops publication.
 3. The release helper queries the npm registry. Network errors stop publication rather than guessing.
 4. If the current Git SHA was already published, it is **not published again**.
@@ -18,7 +18,7 @@ No manual `npm publish` is required. GitHub Actions `.github/workflows/publish-n
 6. `npm publish --access public` uses Trusted Publishing. Provenance is recorded by npm.
 7. After a successful publish, the workflow **attempts** to write the published version back to `main` as a bot commit. Branch protection may prevent this, without undoing a successful npm release. Later releases still calculate versions from the npm registry.
 
-The workflow triggers on source/installer/package files plus the release workflow itself. Documentation-only changes to `docs/` do not trigger npm publication. A bot commit using `GITHUB_TOKEN` does not recursively trigger the workflow.
+Pushes, merges and pull requests do not trigger CI or npm publication.
 
 To verify results see [GitHub Actions](https://github.com/ByBrawe/OpenCode-Queue-Manager/actions/workflows/publish-npm.yml) and [npm](https://www.npmjs.com/package/@bybrawe/opencode-queue-manager). A merge alone is not proof of a successful npm publication.
 
