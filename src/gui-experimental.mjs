@@ -159,37 +159,46 @@ function QueueView(ctx, props) {
   const [status, setStatus] = createSignal("");
   const [loading, setLoading] = createSignal(false);
   let token = 0;
+  let disposed = false;
+  const sameSession = (ref) => !disposed && !!ref && session()?.key === ref.key;
+  const sameRows = (snapshot, rows) => snapshot.length === rows.length && snapshot.every((value, index) => value === rows[index]);
+  const assertDraftScope = (ref, snapshot) => {
+    if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
+    if (snapshot && !sameRows(snapshot, current())) throw new Error(t("error.draftsChanged"));
+  };
   let dragged = null;
   let highlightedDrop = null;
   const current = () => [...(draftStore().value?.items ?? [])];
   const save = (rows) => {
     if (!draftStore().ready()) throw new Error(t("error.draftsLoading"));
-    draftStore().set({ items: limitDrafts(rows, t) });
+    return draftStore().set({ items: limitDrafts(rows, t) });
   };
   const clearSelection = () => { setSelected([]); setPage(0); };
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
   async function refreshInbox(ref = session()) {
-    if (!ref || session()?.key !== ref.key) return;
+    if (!sameSession(ref)) return;
     const id = ref.key;
     const seq = ++token;
     setLoading(true);
     try {
       const response = await ref.server.client.session.inbox.list({ sessionID: ref.id });
-      if (seq !== token || session()?.key !== id) return;
+      if (seq !== token || disposed || session()?.key !== id) return;
       if (!Array.isArray(response)) throw new Error("Invalid native inbox response");
       setNative(response);
       setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key && isCancelableUserPrompt(item))));
     } catch (err) {
-      if (seq === token && session()?.key === id) error(err);
+      if (seq === token && !disposed && session()?.key === id) error(err);
     } finally {
       if (seq === token) setLoading(false);
     }
   }
 
   async function stageRepeated() {
-    if (busy()) return;
+    const ref = session();
+    if (busy() || !sameSession(ref)) return;
+    setBusy(true);
     try {
       const n = assertRepeat(count.value, t);
       const text = content.value.trim();
@@ -200,24 +209,30 @@ function QueueView(ctx, props) {
         confirm: t("addDraft"),
       });
       if (!ok) return;
-      save([...current(), ...Array(n).fill(text)]);
+      assertDraftScope(ref);
+      await save([...current(), ...Array(n).fill(text)]);
       clearSelection();
       notice(`${n} ${t("draftWord")} ✓`);
-    } catch (err) { error(err); }
+    } catch (err) { if (!disposed) error(err); }
+    finally { setBusy(false); }
   }
-  async function addLines(raw) {
-    if (busy()) return;
+  async function addLines(raw, ref = session()) {
+    if (busy() || !sameSession(ref)) return;
+    setBusy(true);
     try {
       const rows = parseLines(raw, t);
-      save([...current(), ...rows]);
+      assertDraftScope(ref);
+      await save([...current(), ...rows]);
       clearSelection();
       notice(`${rows.length} ${t("draftWord")} ✓`);
-    } catch (err) { error(err); }
+    } catch (err) { if (!disposed) error(err); }
+    finally { setBusy(false); }
   }
   async function runFile(file) {
-    if (!file) return;
-    try { await addLines(await file.text()); }
-    catch (err) { error(err); }
+    const ref = session();
+    if (!file || busy() || !sameSession(ref)) return;
+    try { await addLines(await file.text(), ref); }
+    catch (err) { if (sameSession(ref)) error(err); }
   }
   async function publish() {
     if (busy()) return;
@@ -238,7 +253,7 @@ function QueueView(ctx, props) {
       if (!ok) return;
       while (sent < rows.length) {
         // Do not accidentally send into a different routed session.
-        if (session()?.key !== ref.key) throw new Error(t("error.sessionChanged"));
+        if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         const currentRows = [...(store.value?.items ?? [])];
         if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
         await ref.server.client.session.prompt({ sessionID: ref.id, text: rows[sent], delivery: "queue" });
@@ -250,22 +265,29 @@ function QueueView(ctx, props) {
         await store.set({ items: currentRows.slice(1) });
         if (sent % 10 === 0) setStatus(`${sent}/${rows.length} ${t("pendingWord")}…`);
       }
-      if (session()?.key === ref.key) clearSelection();
+      if (sameSession(ref)) clearSelection();
       notice(`${sent} ${t("pendingWord")} ✓`);
     } catch (err) { error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
     finally { setBusy(false); await refreshInbox(); }
   }
 
   async function edit(index) {
-    if (busy()) return;
-    const old = current()[index];
+    const ref = session();
+    if (busy() || !sameSession(ref)) return;
+    const snapshot = current();
+    const old = snapshot[index];
     if (old === undefined) return;
-    const text = await ctx.dialogs.prompt({ title: `#${index + 1} · ${t("edit")}`, value: old, submit: t("save") });
-    if (!text?.trim()) return;
-    const rows = current();
+    setBusy(true);
+    try {
+      const text = await ctx.dialogs.prompt({ title: `#${index + 1} · ${t("edit")}`, value: old, submit: t("save") });
+      if (!text?.trim()) return;
+      assertDraftScope(ref, snapshot);
+      const rows = current();
     if (rows[index] !== old) return error(new Error(t("error.listChanged")));
-    rows[index] = text.trim();
-    save(rows);
+      rows[index] = text.trim();
+      await save(rows);
+    } catch (err) { if (!disposed) error(err); }
+    finally { setBusy(false); }
   }
   // Publish has no native reorder API: only staged drafts may move.
   function commitOrder(result) {
@@ -339,26 +361,41 @@ function QueueView(ctx, props) {
     commitOrder(dropSelected(rows, from.selection, index, position));
   }
   async function deleteSelected() {
-    if (busy()) return;
-    const ids = selected();
+    const ref = session();
+    if (busy() || !sameSession(ref)) return;
+    const snapshot = current();
+    const ids = [...selected()];
     if (!ids.length) return;
-    const ok = await ctx.dialogs.confirm({
+    setBusy(true);
+    try {
+      const ok = await ctx.dialogs.confirm({
       title: t("deleteSelected"), description: `${ids.length}. ${t("deleteSafety")}`,
       confirm: t("deleteSelected"), danger: true,
     });
-    if (!ok) return;
-    const keep = new Set(ids);
-    save(current().filter((_, i) => !keep.has(i)));
-    clearSelection();
+      if (!ok) return;
+      assertDraftScope(ref, snapshot);
+      const keep = new Set(ids);
+      await save(snapshot.filter((_, i) => !keep.has(i)));
+      if (sameSession(ref)) clearSelection();
+    } catch (err) { if (!disposed) error(err); }
+    finally { setBusy(false); }
   }
   async function clearAll() {
-    if (busy() || !current().length) return;
-    const ok = await ctx.dialogs.confirm({
+    const ref = session();
+    const snapshot = current();
+    if (busy() || !sameSession(ref) || !snapshot.length) return;
+    setBusy(true);
+    try {
+      const ok = await ctx.dialogs.confirm({
       title: t("clearAll"), description: `${current().length}. ${t("clearSafety")}`,
       confirm: t("clearAll"), danger: true,
     });
-    if (!ok) return;
-    save([]); clearSelection();
+      if (!ok) return;
+      assertDraftScope(ref, snapshot);
+      await save([]);
+      if (sameSession(ref)) clearSelection();
+    } catch (err) { if (!disposed) error(err); }
+    finally { setBusy(false); }
   }
   async function cancelNative(all = false) {
     if (busy()) return;
@@ -376,18 +413,18 @@ function QueueView(ctx, props) {
       confirm: t(all ? "cancelAll" : "cancelSelected"), danger: true,
     });
       if (!ok) return;
-      if (session()?.key !== ref.key) throw new Error(t("error.sessionChanged"));
+      if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
       const live = await ref.server.client.session.inbox.list({ sessionID: ref.id });
       const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
         if (!cancelable.has(item.id)) continue;
-        if (session()?.key !== ref.key) throw new Error(t("error.sessionShort"));
+        if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
         await ref.server.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id });
         removed++;
       }
       notice(`${removed} ${t("pendingWord")} ×`);
     } catch (err) { error(new Error(`${removed} ${t("pendingWord")}. ${errorMessage(err)}`)); }
-    finally { setBusy(false); if (session()?.key === ref.key) setPendingSelected([]); await refreshInbox(); }
+    finally { setBusy(false); if (sameSession(ref)) setPendingSelected([]); await refreshInbox(); }
   }
 
   const root = element("div", "oqm-root");
@@ -616,7 +653,7 @@ function QueueView(ctx, props) {
     void refreshInbox(session());
   });
   const timer = setInterval(() => { if (!busy() && section() === "native") void refreshInbox(); }, 6000);
-  onCleanup(() => { clearInterval(timer); token++; finishDrag(); });
+  onCleanup(() => { disposed = true; clearInterval(timer); token++; finishDrag(); });
   return root;
 }
 
