@@ -1,53 +1,1643 @@
-/**
- * OpenCode v2 Desktop GUI Queue Manager.
- * Single-file CommonJS GUI bundle: uses ONLY modules supplied by the Desktop host.
- * No external CDN, eval, embedded browser or unapproved native APIs.
- *
- * This is intentionally plain JavaScript instead of JSX so the release archive
- * can contain a prebuilt GUI without requiring npm or Vite on the user's PC.
- * It follows the documented GUI plugin contract (Plugin/Panel/Command/Style).
- */
+// Generated from src by scripts/build-gui-offline.mjs; NOT an official Vite build.
+// Keep the official @opencode/plugin/gui/vite build as the release path.
 "use strict";
 
-const { Plugin, Panel, Command, Style } = require("@opencode/plugin/gui");
+// src/queue-core.mjs
+const __oqmCore = (() => {
+/**
+ * Queue Manager core operations. No OpenCode dependency; deliberately pure.
+ * The UI stages edits here and uses the official native Inbox API to publish.
+ */
+const MAX_BATCH = 500;
+const MAX_FILE_LINES = 1000;
+
+function normalizeCount(value, max = MAX_BATCH) {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 1 || n > max) {
+    throw new Error(`Count must be an integer between 1 and ${max}.`);
+  }
+  return n;
+}
+
+function repeatMessage(text, count) {
+  const message = String(text ?? "").trim();
+  if (!message) throw new Error("Message cannot be blank.");
+  return Array(normalizeCount(count)).fill(message);
+}
+
+function parseMessageLines(content, max = MAX_FILE_LINES) {
+  const lines = String(content ?? "")
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) throw new Error("File contains no non-empty lines.");
+  if (lines.length > max) throw new Error(`File has more than ${max} messages.`);
+  return lines;
+}
+
+function editAt(items, index, text) {
+  assertIndex(items, index);
+  const message = String(text ?? "").trim();
+  if (!message) throw new Error("Message cannot be blank.");
+  const next = [...items];
+  next[index] = message;
+  return next;
+}
+
+function deleteAt(items, index) {
+  assertIndex(items, index);
+  const next = [...items];
+  next.splice(index, 1);
+  return next;
+}
+
+function moveAt(items, from, to) {
+  assertIndex(items, from);
+  assertIndex(items, to);
+  const next = [...items];
+  const [entry] = next.splice(from, 1);
+  next.splice(to, 0, entry);
+  return next;
+}
+
+function summarize(text, max = 90) {
+  const oneLine = String(text).replace(/\s+/g, " ").trim();
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}...` : oneLine;
+}
+
+function assertIndex(items, index) {
+  if (!Number.isInteger(index) || index < 0 || index >= items.length) {
+    throw new RangeError(`Invalid queue index: ${index}`);
+  }
+}
+
+/** Sequential, fail-fast, checkpointed publish.
+ * Failed messages remain in local drafts. A crash after server admission but
+ * before local checkpointing may cause a duplicate; see README.
+ */
+async function flushDrafts({ getNext, accept, dropAccepted }) {
+  let sent = 0;
+  for (;;) {
+    const next = getNext();
+    if (next === undefined) return sent;
+    await accept(next);
+    await dropAccepted(next);
+    sent += 1;
+  }
+}
+
+// Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
+function isCancelableUserPrompt(item) {
+  if (item?.type !== "user" || item.delivery !== "queue") return false;
+  const metadata = item.payload?.metadata;
+  // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
+  if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
+  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
+}
+return { MAX_BATCH, MAX_FILE_LINES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, isCancelableUserPrompt };
+})();
+
+// src/draft-order.mjs
+const __oqmOrder = (() => {
+/**
+ * Pure, stable draft ordering helpers. Selections are original draft indices,
+ * not prompt texts: duplicate messages can be moved independently.
+ * All operations return a new array and updated selection without mutating input.
+ */
+function normalizeSelection(indices, length) {
+  return [...new Set(indices)]
+    .filter((index) => Number.isSafeInteger(index) && index >= 0 && index < length)
+    .sort((a, b) => a - b);
+}
+
+function unchanged(items, selected) {
+  return { items: [...items], selected: normalizeSelection(selected, items.length), changed: false };
+}
+
+function shiftSelected(items, indices, direction) {
+  if (direction !== "up" && direction !== "down") throw new RangeError("Unknown shift direction");
+  const selected = normalizeSelection(indices, items.length);
+  if (!selected.length) return unchanged(items, selected);
+  const next = [...items];
+  const flags = items.map((_, index) => selected.includes(index));
+  let changed = false;
+  if (direction === "up") {
+    for (let index = 1; index < next.length; index++) {
+      if (!flags[index] || flags[index - 1]) continue;
+      [next[index - 1], next[index]] = [next[index], next[index - 1]];
+      [flags[index - 1], flags[index]] = [flags[index], flags[index - 1]];
+      changed = true;
+    }
+  } else {
+    for (let index = next.length - 2; index >= 0; index--) {
+      if (!flags[index] || flags[index + 1]) continue;
+      [next[index + 1], next[index]] = [next[index], next[index + 1]];
+      [flags[index + 1], flags[index]] = [flags[index], flags[index + 1]];
+      changed = true;
+    }
+  }
+  return { items: next, selected: flags.flatMap((flag, index) => flag ? [index] : []), changed };
+}
+
+function moveSelectedToEdge(items, indices, edge) {
+  if (edge !== "start" && edge !== "end") throw new RangeError("Unknown edge");
+  const selected = normalizeSelection(indices, items.length);
+  if (!selected.length) return unchanged(items, selected);
+  const chosen = new Set(selected);
+  const moved = selected.map((index) => items[index]);
+  const rest = items.filter((_, index) => !chosen.has(index));
+  const next = edge === "start" ? [...moved, ...rest] : [...rest, ...moved];
+  const begin = edge === "start" ? 0 : rest.length;
+  const newSelected = moved.map((_, index) => begin + index);
+  return {
+    items: next,
+    selected: newSelected,
+    changed: selected.some((oldIndex, index) => oldIndex !== newSelected[index]),
+  };
+}
+
+/**
+ * Move the dragged selection before or after the original target row.
+ * When the target is part of the selected block it is a safe no-op.
+ */
+function dropSelected(items, indices, target, placement = "before") {
+  if (placement !== "before" && placement !== "after") throw new RangeError("Unknown drop placement");
+  const selected = normalizeSelection(indices, items.length);
+  if (!selected.length || !Number.isInteger(target) || target < 0 || target >= items.length || selected.includes(target)) {
+    return unchanged(items, selected);
+  }
+  const chosen = new Set(selected);
+  const restIndices = items.map((_, index) => index).filter((index) => !chosen.has(index));
+  const insertAt = restIndices.indexOf(target) + (placement === "after" ? 1 : 0);
+  const moved = selected.map((index) => items[index]);
+  const rest = restIndices.map((index) => items[index]);
+  const next = [...rest.slice(0, insertAt), ...moved, ...rest.slice(insertAt)];
+  const newSelected = moved.map((_, index) => insertAt + index);
+  return {
+    items: next,
+    selected: newSelected,
+    changed: selected.some((oldIndex, index) => oldIndex !== newSelected[index]),
+  };
+}
+return { normalizeSelection, shiftSelected, moveSelectedToEdge, dropSelected };
+})();
+
+// src/i18n/labels.mjs
+const __oqmLabels = (() => {
+/** Full primary Desktop controls in 20 languages. Do not change key order. */
+const UI_KEYS = ["open","subtitle","drafts","native","language","auto","repeat","count","prompt","addDraft","import","exampleLines","addLines","file","search","reverse","selectMatches","selectPage","selectAll","clearSelection","deleteSelected","moveUp","moveDown","moveStart","moveEnd","dragHelp","loadingDraft","emptyDraft","previous","next","clearAll","sendAll"];
+const rows = {
+  "en": [
+    "Open Queue Manager",
+    "Desktop · Session drafts · Native queue",
+    "Draft list",
+    "Native queue",
+    "Language",
+    "Follow OpenCode",
+    "Repeat a prompt N times",
+    "Count",
+    "Prompt",
+    "Add to drafts",
+    "Paste lines or import TXT (one line = one message)",
+    "continue; run tests; fix errors",
+    "Add lines",
+    "Choose TXT file",
+    "Search messages",
+    "Reverse",
+    "Select matches",
+    "Select page",
+    "Select all",
+    "Clear selection",
+    "Delete selected",
+    "↑ Move selected up",
+    "↓ Move selected down",
+    "⇡ To start",
+    "⇣ To end",
+    "☑ Select rows; drag ⠿ to reorder one or many. Alt+↑/↓/Home/End. Drafts only.",
+    "Loading drafts…",
+    "No messages found.",
+    "Previous",
+    "Next",
+    "Clear all drafts",
+    "Send all to queue"
+  ],
+  "tr": [
+    "Queue Manager panelini aç",
+    "Desktop · Oturuma özel taslaklar · Yerel kuyruk",
+    "Taslak liste",
+    "Gerçek kuyruk",
+    "Dil",
+    "OpenCode dilini kullan",
+    "Aynı mesajı N kez oluştur",
+    "Adet",
+    "Mesaj",
+    "Taslağa ekle",
+    "Alt alta mesaj yapıştır veya TXT dosyası seç (1 satır = 1 mesaj)",
+    "devam et; testleri çalıştır; hataları düzelt",
+    "Satırları ekle",
+    "TXT dosyası seç",
+    "Mesajlarda ara",
+    "Ters",
+    "Eşleşenleri seç",
+    "Bu sayfayı seç",
+    "Tümünü seç",
+    "Seçimi kaldır",
+    "Seçilileri sil",
+    "↑ Seçilileri yukarı",
+    "↓ Seçilileri aşağı",
+    "⇡ Başa",
+    "⇣ Sona",
+    "☑ Satırları işaretle; ⠿ tutamacından sürükle-bırak ile tekli veya toplu taşı. Klavye: Alt+↑/↓, Alt+Home/End. Yalnızca taslaklar.",
+    "Taslaklar yükleniyor…",
+    "Mesaj bulunamadı.",
+    "Önceki",
+    "Sonraki",
+    "Bütün taslakları temizle",
+    "Tümünü kuyruğa aktar"
+  ],
+  "de": [
+    "Queue Manager öffnen",
+    "Desktop · Sitzungsentwürfe · Warteschlange",
+    "Entwürfe",
+    "Echte Warteschlange",
+    "Sprache",
+    "OpenCode-Sprache",
+    "Eine Nachricht N-mal wiederholen",
+    "Anzahl",
+    "Nachricht",
+    "Zu Entwürfen hinzufügen",
+    "Zeilen einfügen oder TXT importieren (eine Zeile = eine Nachricht)",
+    "weiter; Tests ausführen; Fehler beheben",
+    "Zeilen hinzufügen",
+    "TXT-Datei wählen",
+    "Nachrichten suchen",
+    "Umkehren",
+    "Treffer auswählen",
+    "Seite auswählen",
+    "Alle auswählen",
+    "Auswahl aufheben",
+    "Auswahl löschen",
+    "↑ Auswahl nach oben",
+    "↓ Auswahl nach unten",
+    "⇡ An den Anfang",
+    "⇣ Ans Ende",
+    "☑ Zeilen markieren und mit ⠿ einzeln oder gemeinsam ziehen. Alt+↑/↓/Pos1/Ende. Nur Entwürfe.",
+    "Entwürfe werden geladen…",
+    "Keine Nachrichten gefunden.",
+    "Zurück",
+    "Weiter",
+    "Alle Entwürfe löschen",
+    "Alle einreihen"
+  ],
+  "fr": [
+    "Ouvrir Queue Manager",
+    "Desktop · Brouillons de session · File native",
+    "Brouillons",
+    "File réelle",
+    "Langue",
+    "Langue d’OpenCode",
+    "Répéter un message N fois",
+    "Nombre",
+    "Message",
+    "Ajouter aux brouillons",
+    "Coller des lignes ou importer un TXT (1 ligne = 1 message)",
+    "continuer; lancer les tests; corriger les erreurs",
+    "Ajouter les lignes",
+    "Choisir un TXT",
+    "Rechercher des messages",
+    "Inverser",
+    "Sélectionner les résultats",
+    "Sélectionner la page",
+    "Tout sélectionner",
+    "Désélectionner",
+    "Supprimer la sélection",
+    "↑ Monter la sélection",
+    "↓ Descendre la sélection",
+    "⇡ Au début",
+    "⇣ À la fin",
+    "☑ Cochez les lignes puis glissez ⠿ pour les déplacer ensemble. Alt+↑/↓/Début/Fin. Brouillons uniquement.",
+    "Chargement des brouillons…",
+    "Aucun message trouvé.",
+    "Précédent",
+    "Suivant",
+    "Effacer les brouillons",
+    "Tout envoyer à la file"
+  ],
+  "es": [
+    "Abrir Queue Manager",
+    "Escritorio · Borradores por sesión · Cola nativa",
+    "Borradores",
+    "Cola real",
+    "Idioma",
+    "Idioma de OpenCode",
+    "Repetir un mensaje N veces",
+    "Cantidad",
+    "Mensaje",
+    "Añadir a borradores",
+    "Pega líneas o importa TXT (1 línea = 1 mensaje)",
+    "continúa; ejecuta pruebas; corrige errores",
+    "Añadir líneas",
+    "Elegir TXT",
+    "Buscar mensajes",
+    "Invertir",
+    "Seleccionar coincidencias",
+    "Seleccionar página",
+    "Seleccionar todo",
+    "Quitar selección",
+    "Eliminar selección",
+    "↑ Subir selección",
+    "↓ Bajar selección",
+    "⇡ Al principio",
+    "⇣ Al final",
+    "☑ Marca filas y arrastra ⠿ para mover una o varias. Alt+↑/↓/Inicio/Fin. Solo borradores.",
+    "Cargando borradores…",
+    "No se encontraron mensajes.",
+    "Anterior",
+    "Siguiente",
+    "Borrar borradores",
+    "Enviar todo a la cola"
+  ],
+  "it": [
+    "Apri Queue Manager",
+    "Desktop · Bozze per sessione · Coda nativa",
+    "Bozze",
+    "Coda reale",
+    "Lingua",
+    "Lingua di OpenCode",
+    "Ripeti un messaggio N volte",
+    "Quantità",
+    "Messaggio",
+    "Aggiungi alle bozze",
+    "Incolla righe o importa TXT (1 riga = 1 messaggio)",
+    "continua; esegui i test; correggi errori",
+    "Aggiungi righe",
+    "Scegli TXT",
+    "Cerca messaggi",
+    "Inverti",
+    "Seleziona risultati",
+    "Seleziona pagina",
+    "Seleziona tutto",
+    "Deseleziona",
+    "Elimina selezionati",
+    "↑ Sposta su",
+    "↓ Sposta giù",
+    "⇡ All’inizio",
+    "⇣ Alla fine",
+    "☑ Seleziona righe e trascina ⠿ per spostarle insieme. Alt+↑/↓/Home/Fine. Solo bozze.",
+    "Caricamento bozze…",
+    "Nessun messaggio trovato.",
+    "Precedente",
+    "Successivo",
+    "Cancella tutte le bozze",
+    "Invia tutto in coda"
+  ],
+  "pt-BR": [
+    "Abrir Queue Manager",
+    "Desktop · Rascunhos por sessão · Fila nativa",
+    "Rascunhos",
+    "Fila real",
+    "Idioma",
+    "Idioma do OpenCode",
+    "Repetir uma mensagem N vezes",
+    "Quantidade",
+    "Mensagem",
+    "Adicionar aos rascunhos",
+    "Cole linhas ou importe TXT (1 linha = 1 mensagem)",
+    "continue; execute testes; corrija erros",
+    "Adicionar linhas",
+    "Escolher TXT",
+    "Pesquisar mensagens",
+    "Inverter",
+    "Selecionar resultados",
+    "Selecionar página",
+    "Selecionar tudo",
+    "Limpar seleção",
+    "Excluir selecionados",
+    "↑ Mover para cima",
+    "↓ Mover para baixo",
+    "⇡ Para o início",
+    "⇣ Para o fim",
+    "☑ Marque as linhas e arraste ⠿ para movê-las juntas. Alt+↑/↓/Home/End. Só rascunhos.",
+    "Carregando rascunhos…",
+    "Nenhuma mensagem encontrada.",
+    "Anterior",
+    "Próximo",
+    "Limpar todos os rascunhos",
+    "Enviar tudo para a fila"
+  ],
+  "ru": [
+    "Открыть Queue Manager",
+    "Десктоп · Черновики сеанса · Очередь OpenCode",
+    "Черновики",
+    "Реальная очередь",
+    "Язык",
+    "Язык OpenCode",
+    "Повторить сообщение N раз",
+    "Количество",
+    "Сообщение",
+    "Добавить в черновики",
+    "Вставьте строки или импортируйте TXT (1 строка = 1 сообщение)",
+    "продолжай; запусти тесты; исправь ошибки",
+    "Добавить строки",
+    "Выбрать TXT",
+    "Поиск сообщений",
+    "Обратить порядок",
+    "Выбрать совпадения",
+    "Выбрать страницу",
+    "Выбрать всё",
+    "Снять выделение",
+    "Удалить выбранное",
+    "↑ Поднять выбранное",
+    "↓ Опустить выбранное",
+    "⇡ В начало",
+    "⇣ В конец",
+    "☑ Отметьте строки и перетащите ⠿ для группового переноса. Alt+↑/↓/Home/End. Только черновики.",
+    "Загрузка черновиков…",
+    "Сообщения не найдены.",
+    "Назад",
+    "Далее",
+    "Очистить черновики",
+    "Отправить всё в очередь"
+  ],
+  "uk": [
+    "Відкрити Queue Manager",
+    "Desktop · Чернетки сеансу · Черга OpenCode",
+    "Чернетки",
+    "Реальна черга",
+    "Мова",
+    "Мова OpenCode",
+    "Повторити повідомлення N разів",
+    "Кількість",
+    "Повідомлення",
+    "Додати до чернеток",
+    "Вставте рядки або імпортуйте TXT (1 рядок = 1 повідомлення)",
+    "продовжуй; запусти тести; виправ помилки",
+    "Додати рядки",
+    "Вибрати TXT",
+    "Шукати повідомлення",
+    "Обернути порядок",
+    "Вибрати збіги",
+    "Вибрати сторінку",
+    "Вибрати все",
+    "Зняти виділення",
+    "Видалити вибране",
+    "↑ Перемістити вище",
+    "↓ Перемістити нижче",
+    "⇡ На початок",
+    "⇣ У кінець",
+    "☑ Позначте рядки й перетягніть ⠿ разом. Alt+↑/↓/Home/End. Лише чернетки.",
+    "Завантаження чернеток…",
+    "Повідомлень не знайдено.",
+    "Назад",
+    "Далі",
+    "Очистити чернетки",
+    "Надіслати все в чергу"
+  ],
+  "pl": [
+    "Otwórz Queue Manager",
+    "Desktop · Szkice sesji · Kolejka natywna",
+    "Szkice",
+    "Prawdziwa kolejka",
+    "Język",
+    "Język OpenCode",
+    "Powtórz wiadomość N razy",
+    "Liczba",
+    "Wiadomość",
+    "Dodaj do szkiców",
+    "Wklej wiersze lub importuj TXT (1 wiersz = 1 wiadomość)",
+    "kontynuuj; uruchom testy; napraw błędy",
+    "Dodaj wiersze",
+    "Wybierz TXT",
+    "Szukaj wiadomości",
+    "Odwróć",
+    "Wybierz pasujące",
+    "Wybierz stronę",
+    "Zaznacz wszystko",
+    "Wyczyść zaznaczenie",
+    "Usuń zaznaczone",
+    "↑ Przesuń w górę",
+    "↓ Przesuń w dół",
+    "⇡ Na początek",
+    "⇣ Na koniec",
+    "☑ Zaznacz wiersze i przeciągnij ⠿, aby przenieść grupę. Alt+↑/↓/Home/End. Tylko szkice.",
+    "Ładowanie szkiców…",
+    "Brak wiadomości.",
+    "Poprzednia",
+    "Następna",
+    "Wyczyść wszystkie szkice",
+    "Wyślij wszystko do kolejki"
+  ],
+  "nl": [
+    "Queue Manager openen",
+    "Desktop · Concepten per sessie · Wachtrij",
+    "Concepten",
+    "Echte wachtrij",
+    "Taal",
+    "OpenCode-taal",
+    "Herhaal een bericht N keer",
+    "Aantal",
+    "Bericht",
+    "Toevoegen aan concepten",
+    "Plak regels of importeer TXT (1 regel = 1 bericht)",
+    "ga door; voer tests uit; herstel fouten",
+    "Regels toevoegen",
+    "TXT kiezen",
+    "Berichten zoeken",
+    "Omkeren",
+    "Overeenkomsten selecteren",
+    "Pagina selecteren",
+    "Alles selecteren",
+    "Selectie wissen",
+    "Selectie verwijderen",
+    "↑ Selectie omhoog",
+    "↓ Selectie omlaag",
+    "⇡ Naar begin",
+    "⇣ Naar einde",
+    "☑ Vink regels aan en sleep ⠿ om ze samen te verplaatsen. Alt+↑/↓/Home/End. Alleen concepten.",
+    "Concepten laden…",
+    "Geen berichten gevonden.",
+    "Vorige",
+    "Volgende",
+    "Alle concepten wissen",
+    "Alles naar wachtrij"
+  ],
+  "sv": [
+    "Öppna Queue Manager",
+    "Desktop · Sessionsutkast · Inbyggd kö",
+    "Utkast",
+    "Verklig kö",
+    "Språk",
+    "OpenCodes språk",
+    "Upprepa ett meddelande N gånger",
+    "Antal",
+    "Meddelande",
+    "Lägg till utkast",
+    "Klistra in rader eller importera TXT (1 rad = 1 meddelande)",
+    "fortsätt; kör tester; rätta fel",
+    "Lägg till rader",
+    "Välj TXT",
+    "Sök meddelanden",
+    "Vänd ordning",
+    "Markera träffar",
+    "Markera sida",
+    "Markera alla",
+    "Avmarkera",
+    "Ta bort markerade",
+    "↑ Flytta upp",
+    "↓ Flytta ned",
+    "⇡ Till början",
+    "⇣ Till slutet",
+    "☑ Markera rader och dra ⠿ för att flytta flera samtidigt. Alt+↑/↓/Home/End. Bara utkast.",
+    "Läser in utkast…",
+    "Inga meddelanden hittades.",
+    "Föregående",
+    "Nästa",
+    "Rensa alla utkast",
+    "Skicka alla till kön"
+  ],
+  "ja": [
+    "Queue Managerを開く",
+    "デスクトップ · セッション別下書き · ネイティブキュー",
+    "下書き一覧",
+    "実際のキュー",
+    "言語",
+    "OpenCodeの言語",
+    "メッセージをN回繰り返す",
+    "件数",
+    "メッセージ",
+    "下書きに追加",
+    "行を貼り付けるかTXTを読み込む（1行＝1メッセージ）",
+    "続けて; テストを実行; エラーを修正",
+    "行を追加",
+    "TXTを選択",
+    "メッセージを検索",
+    "逆順",
+    "一致を選択",
+    "ページを選択",
+    "すべて選択",
+    "選択解除",
+    "選択を削除",
+    "↑ 選択を上へ",
+    "↓ 選択を下へ",
+    "⇡ 先頭へ",
+    "⇣ 末尾へ",
+    "☑ 行を選び⠿をドラッグすると複数行をまとめて移動できます。Alt+↑/↓/Home/End。下書きのみ。",
+    "下書きを読み込み中…",
+    "メッセージがありません。",
+    "前へ",
+    "次へ",
+    "下書きをすべて削除",
+    "すべてキューへ送信"
+  ],
+  "ko": [
+    "Queue Manager 열기",
+    "데스크톱 · 세션별 초안 · 기본 대기열",
+    "초안 목록",
+    "실제 대기열",
+    "언어",
+    "OpenCode 언어",
+    "메시지를 N번 반복",
+    "개수",
+    "메시지",
+    "초안에 추가",
+    "줄을 붙여넣거나 TXT 가져오기 (한 줄 = 한 메시지)",
+    "계속해; 테스트 실행; 오류 수정",
+    "줄 추가",
+    "TXT 선택",
+    "메시지 검색",
+    "역순",
+    "일치 항목 선택",
+    "페이지 선택",
+    "전체 선택",
+    "선택 해제",
+    "선택 항목 삭제",
+    "↑ 선택 항목 위로",
+    "↓ 선택 항목 아래로",
+    "⇡ 맨 앞으로",
+    "⇣ 맨 뒤로",
+    "☑ 항목을 체크하고 ⠿를 끌어 여러 개를 함께 이동합니다. Alt+↑/↓/Home/End. 초안만 해당합니다.",
+    "초안 불러오는 중…",
+    "메시지가 없습니다.",
+    "이전",
+    "다음",
+    "모든 초안 지우기",
+    "모두 대기열로 보내기"
+  ],
+  "zh-CN": [
+    "打开 Queue Manager",
+    "桌面版 · 会话草稿 · 原生队列",
+    "草稿列表",
+    "实际队列",
+    "语言",
+    "跟随 OpenCode",
+    "将消息重复 N 次",
+    "数量",
+    "消息",
+    "添加到草稿",
+    "粘贴多行或导入 TXT（每行一条消息）",
+    "继续; 运行测试; 修复错误",
+    "添加多行",
+    "选择 TXT",
+    "搜索消息",
+    "反转顺序",
+    "选择匹配项",
+    "选择本页",
+    "全选",
+    "取消选择",
+    "删除选中项",
+    "↑ 上移选中项",
+    "↓ 下移选中项",
+    "⇡ 移至开头",
+    "⇣ 移至末尾",
+    "☑ 勾选多行，再拖动 ⠿ 一起排序。快捷键 Alt+↑/↓/Home/End。仅影响草稿。",
+    "正在加载草稿…",
+    "没有找到消息。",
+    "上一页",
+    "下一页",
+    "清空所有草稿",
+    "全部加入队列"
+  ],
+  "ar": [
+    "فتح Queue Manager",
+    "سطح المكتب · مسودات الجلسة · قائمة الانتظار",
+    "المسودات",
+    "قائمة الانتظار الفعلية",
+    "اللغة",
+    "لغة OpenCode",
+    "تكرار الرسالة N مرة",
+    "العدد",
+    "الرسالة",
+    "إضافة إلى المسودات",
+    "الصق أسطرًا أو استورد TXT (سطر واحد = رسالة واحدة)",
+    "تابع; شغّل الاختبارات; أصلح الأخطاء",
+    "إضافة الأسطر",
+    "اختيار TXT",
+    "البحث في الرسائل",
+    "عكس الترتيب",
+    "تحديد المطابقات",
+    "تحديد الصفحة",
+    "تحديد الكل",
+    "إلغاء التحديد",
+    "حذف المحدد",
+    "↑ رفع المحدد",
+    "↓ خفض المحدد",
+    "⇡ إلى البداية",
+    "⇣ إلى النهاية",
+    "☑ حدد الأسطر واسحب ⠿ لنقل عدة رسائل معًا. Alt+↑/↓/Home/End. للمسودات فقط.",
+    "جارٍ تحميل المسودات…",
+    "لم يتم العثور على رسائل.",
+    "السابق",
+    "التالي",
+    "مسح كل المسودات",
+    "إرسال الكل إلى قائمة الانتظار"
+  ],
+  "hi": [
+    "Queue Manager खोलें",
+    "डेस्कटॉप · सत्र ड्राफ्ट · मूल कतार",
+    "ड्राफ्ट सूची",
+    "वास्तविक कतार",
+    "भाषा",
+    "OpenCode की भाषा",
+    "संदेश N बार दोहराएँ",
+    "संख्या",
+    "संदेश",
+    "ड्राफ्ट में जोड़ें",
+    "पंक्तियाँ चिपकाएँ या TXT आयात करें (एक पंक्ति = एक संदेश)",
+    "जारी रखो; परीक्षण चलाओ; त्रुटियाँ सुधारो",
+    "पंक्तियाँ जोड़ें",
+    "TXT चुनें",
+    "संदेश खोजें",
+    "क्रम उलटें",
+    "मेल चुनें",
+    "पृष्ठ चुनें",
+    "सभी चुनें",
+    "चयन हटाएँ",
+    "चयनित हटाएँ",
+    "↑ चयन ऊपर",
+    "↓ चयन नीचे",
+    "⇡ शुरू में",
+    "⇣ अंत में",
+    "☑ पंक्तियाँ चुनें और ⠿ खींचकर समूह में क्रम बदलें। Alt+↑/↓/Home/End। केवल ड्राफ्ट।",
+    "ड्राफ्ट लोड हो रहे हैं…",
+    "कोई संदेश नहीं मिला।",
+    "पिछला",
+    "अगला",
+    "सभी ड्राफ्ट साफ़ करें",
+    "सभी को कतार में भेजें"
+  ],
+  "id": [
+    "Buka Queue Manager",
+    "Desktop · Draf per sesi · Antrean bawaan",
+    "Daftar draf",
+    "Antrean nyata",
+    "Bahasa",
+    "Ikuti bahasa OpenCode",
+    "Ulangi pesan N kali",
+    "Jumlah",
+    "Pesan",
+    "Tambah ke draf",
+    "Tempel baris atau impor TXT (1 baris = 1 pesan)",
+    "lanjutkan; jalankan tes; perbaiki kesalahan",
+    "Tambah baris",
+    "Pilih TXT",
+    "Cari pesan",
+    "Balik urutan",
+    "Pilih yang cocok",
+    "Pilih halaman",
+    "Pilih semua",
+    "Hapus pilihan",
+    "Hapus yang dipilih",
+    "↑ Naikkan pilihan",
+    "↓ Turunkan pilihan",
+    "⇡ Ke awal",
+    "⇣ Ke akhir",
+    "☑ Centang baris dan seret ⠿ untuk memindahkan bersama. Alt+↑/↓/Home/End. Hanya draf.",
+    "Memuat draf…",
+    "Pesan tidak ditemukan.",
+    "Sebelumnya",
+    "Berikutnya",
+    "Hapus semua draf",
+    "Kirim semua ke antrean"
+  ],
+  "vi": [
+    "Mở Queue Manager",
+    "Máy tính · Bản nháp theo phiên · Hàng đợi gốc",
+    "Danh sách nháp",
+    "Hàng đợi thực",
+    "Ngôn ngữ",
+    "Theo ngôn ngữ OpenCode",
+    "Lặp tin nhắn N lần",
+    "Số lượng",
+    "Tin nhắn",
+    "Thêm vào bản nháp",
+    "Dán các dòng hoặc nhập TXT (mỗi dòng = một tin nhắn)",
+    "tiếp tục; chạy kiểm thử; sửa lỗi",
+    "Thêm dòng",
+    "Chọn TXT",
+    "Tìm tin nhắn",
+    "Đảo thứ tự",
+    "Chọn kết quả khớp",
+    "Chọn trang",
+    "Chọn tất cả",
+    "Bỏ chọn",
+    "Xóa mục đã chọn",
+    "↑ Chuyển lên",
+    "↓ Chuyển xuống",
+    "⇡ Lên đầu",
+    "⇣ Xuống cuối",
+    "☑ Chọn các dòng rồi kéo ⠿ để chuyển cùng lúc. Alt+↑/↓/Home/End. Chỉ bản nháp.",
+    "Đang tải bản nháp…",
+    "Không tìm thấy tin nhắn.",
+    "Trước",
+    "Tiếp",
+    "Xóa mọi bản nháp",
+    "Gửi tất cả vào hàng đợi"
+  ],
+  "fa": [
+    "باز کردن Queue Manager",
+    "دسکتاپ · پیش‌نویس‌های نشست · صف اصلی",
+    "فهرست پیش‌نویس‌ها",
+    "صف واقعی",
+    "زبان",
+    "زبان OpenCode",
+    "تکرار پیام N بار",
+    "تعداد",
+    "پیام",
+    "افزودن به پیش‌نویس",
+    "سطرها را جای‌گذاری یا فایل TXT وارد کنید (هر سطر = یک پیام)",
+    "ادامه بده; آزمون‌ها را اجرا کن; خطاها را رفع کن",
+    "افزودن سطرها",
+    "انتخاب TXT",
+    "جست‌وجوی پیام‌ها",
+    "معکوس کردن",
+    "انتخاب موارد مطابق",
+    "انتخاب صفحه",
+    "انتخاب همه",
+    "لغو انتخاب",
+    "حذف انتخاب‌شده‌ها",
+    "↑ انتقال به بالا",
+    "↓ انتقال به پایین",
+    "⇡ به ابتدا",
+    "⇣ به انتها",
+    "☑ سطرها را علامت بزنید و با کشیدن ⠿ گروهی جابه‌جا کنید. Alt+↑/↓/Home/End. فقط پیش‌نویس‌ها.",
+    "بارگذاری پیش‌نویس‌ها…",
+    "پیامی پیدا نشد.",
+    "قبلی",
+    "بعدی",
+    "پاک‌کردن همه پیش‌نویس‌ها",
+    "ارسال همه به صف"
+  ]
+};
+const UI_LABELS = Object.fromEntries(
+  Object.entries(rows).map(([lang, values]) => [lang,
+    Object.fromEntries(UI_KEYS.map((key, index) => [key, values[index]]))
+  ])
+);
+return { UI_KEYS, UI_LABELS };
+})();
+
+// src/i18n/details.mjs
+const __oqmDetails = (() => {
+/** Secondary controls, safety messages and feature descriptions in 20 locales. */
+const DETAIL_KEYS = ["nativeHelp","refresh","cancelSelected","cancelAll","loadingNative","emptyNative","edit","save","duplicate","drag","singleUp","singleDown","singleTop","singleEnd","noSession","stageSafety","sendSafety","clearSafety","cancelSafety","deleteSafety","featureTitle","featureBody","pageWord","selectedWord","matchedWord","samplePrompt","draftWord","pendingWord"];
+const rows = {
+  "en": [
+    "OpenCode's pending queue (running work is separate). Sort drafts before sending.",
+    "Refresh",
+    "Cancel selected pending",
+    "Cancel all pending",
+    "Loading queue…",
+    "No pending messages.",
+    "Edit",
+    "Save",
+    "Duplicate",
+    "Drag",
+    "Move up",
+    "Move down",
+    "Move to start",
+    "Move to end",
+    "Open a chat session first.",
+    "Drafts only. Nothing is sent to the model yet.",
+    "Sending can start model work and incur charges. Check the messages first.",
+    "Only drafts will be cleared; the real queue stays unchanged.",
+    "Only pending messages will be canceled; running work continues.",
+    "Only the selected drafts will be deleted.",
+    "Queue Manager features",
+    "Create 10–500 repeated prompts, paste tasks or import TXT, edit and search drafts, reorder one or many messages by drag-and-drop, then explicitly send to the native OpenCode queue. Inspect or cancel pending messages; running tasks stay untouched.",
+    "page",
+    "selected",
+    "matches",
+    "continue",
+    "drafts",
+    "pending"
+  ],
+  "tr": [
+    "OpenCode'un gerçek bekleyen kuyruğu (çalışan görev ayrı). Göndermeden önce taslakları sırala.",
+    "Yenile",
+    "Seçili mesajları iptal et",
+    "Tüm bekleyenleri iptal et",
+    "Kuyruk yükleniyor…",
+    "Bekleyen mesaj yok.",
+    "Düzenle",
+    "Kaydet",
+    "Kopyala",
+    "Sürükle",
+    "Yukarı taşı",
+    "Aşağı taşı",
+    "En başa taşı",
+    "En sona taşı",
+    "Önce bir OpenCode sohbet oturumu aç.",
+    "Yalnızca taslak. Henüz modele mesaj gönderilmeyecek.",
+    "Gönderim model çalışmasını başlatabilir ve maliyet oluşturabilir. Önce mesajları kontrol et.",
+    "Yalnızca taslaklar silinir; gerçek kuyruk değişmez.",
+    "Yalnızca bekleyen mesajlar iptal edilir; çalışan görev sürer.",
+    "Yalnızca seçilen taslaklar silinir.",
+    "Queue Manager özellikleri",
+    "10–500 kez mesaj tekrarla, görevleri yapıştır veya TXT içe aktar, taslakları düzenle ve ara, bir veya birden çok mesajı sürükle-bırak ile sırala, ardından onaylayarak OpenCode kuyruğuna gönder. Bekleyenleri görüntüle/iptal et; çalışan görev etkilenmez.",
+    "sayfa",
+    "seçili",
+    "eşleşen",
+    "devam et",
+    "taslak",
+    "bekleyen"
+  ],
+  "de": [
+    "Echte OpenCode-Warteschlange (laufende Aufgaben separat). Entwürfe vor dem Senden sortieren.",
+    "Aktualisieren",
+    "Ausgewählte wartende abbrechen",
+    "Alle wartenden abbrechen",
+    "Warteschlange lädt…",
+    "Keine wartenden Nachrichten.",
+    "Bearbeiten",
+    "Speichern",
+    "Duplizieren",
+    "Ziehen",
+    "Nach oben",
+    "Nach unten",
+    "An den Anfang",
+    "Ans Ende",
+    "Bitte zuerst einen Chat öffnen.",
+    "Nur Entwürfe; noch nichts an das Modell gesendet.",
+    "Das Senden kann Modellarbeit starten und Kosten verursachen. Bitte vorher prüfen.",
+    "Nur Entwürfe werden gelöscht; die echte Warteschlange bleibt erhalten.",
+    "Nur wartende Nachrichten werden abgebrochen; laufende Arbeit geht weiter.",
+    "Nur ausgewählte Entwürfe werden gelöscht.",
+    "Funktionen des Queue Managers",
+    "Nachrichten 10–500 Mal wiederholen, Aufgaben einfügen oder TXT importieren, Entwürfe bearbeiten und durchsuchen, einzelne oder mehrere Einträge per Drag-and-drop sortieren und nach Bestätigung in die OpenCode-Warteschlange senden. Wartende Nachrichten anzeigen oder abbrechen; laufende Aufgaben bleiben unberührt.",
+    "Seite",
+    "ausgewählt",
+    "Treffer",
+    "weiter",
+    "Entwürfe",
+    "wartend"
+  ],
+  "fr": [
+    "File d'attente OpenCode (tâches actives à part). Triez les brouillons avant l'envoi.",
+    "Actualiser",
+    "Annuler les éléments sélectionnés",
+    "Annuler tous les éléments en attente",
+    "Chargement de la file…",
+    "Aucun élément en attente.",
+    "Modifier",
+    "Enregistrer",
+    "Dupliquer",
+    "Glisser",
+    "Monter",
+    "Descendre",
+    "Placer au début",
+    "Placer à la fin",
+    "Ouvrez d'abord une conversation.",
+    "Brouillons seulement : aucun message envoyé au modèle.",
+    "L'envoi peut lancer des tâches du modèle et engendrer des frais. Vérifiez avant.",
+    "Seuls les brouillons seront effacés, pas la file réelle.",
+    "Seuls les messages en attente seront annulés, pas le travail en cours.",
+    "Seuls les brouillons sélectionnés seront supprimés.",
+    "Fonctions de Queue Manager",
+    "Répétez un message 10 à 500 fois, collez des tâches ou importez un TXT, modifiez et recherchez les brouillons, réordonnez un ou plusieurs messages par glisser-déposer, puis confirmez leur envoi à la file native OpenCode. Consultez ou annulez les messages en attente sans toucher aux tâches actives.",
+    "page",
+    "sélectionnés",
+    "résultats",
+    "continuer",
+    "brouillons",
+    "en attente"
+  ],
+  "es": [
+    "Cola real de OpenCode (las tareas en curso van aparte). Ordena los borradores antes de enviarlos.",
+    "Actualizar",
+    "Cancelar pendientes seleccionados",
+    "Cancelar todos los pendientes",
+    "Cargando cola…",
+    "No hay mensajes pendientes.",
+    "Editar",
+    "Guardar",
+    "Duplicar",
+    "Arrastrar",
+    "Subir",
+    "Bajar",
+    "Mover al inicio",
+    "Mover al final",
+    "Abre primero una sesión de chat.",
+    "Solo borradores; todavía no se envía nada al modelo.",
+    "El envío puede iniciar tareas del modelo y generar costes. Revisa antes.",
+    "Solo se borran los borradores; la cola real no cambia.",
+    "Solo se cancelan los mensajes pendientes; la tarea activa continúa.",
+    "Solo se eliminarán los borradores elegidos.",
+    "Funciones de Queue Manager",
+    "Repite mensajes de 10 a 500 veces, pega tareas o importa TXT, edita y busca borradores, reordena uno o varios con arrastrar y soltar y envíalos a la cola nativa de OpenCode tras confirmar. Consulta o cancela pendientes sin afectar las tareas activas.",
+    "página",
+    "seleccionados",
+    "coincidencias",
+    "continúa",
+    "borradores",
+    "pendientes"
+  ],
+  "it": [
+    "Coda reale di OpenCode (lavori in corso separati). Ordina le bozze prima dell'invio.",
+    "Aggiorna",
+    "Annulla selezionati in attesa",
+    "Annulla tutti in attesa",
+    "Caricamento coda…",
+    "Nessun messaggio in attesa.",
+    "Modifica",
+    "Salva",
+    "Duplica",
+    "Trascina",
+    "Sposta su",
+    "Sposta giù",
+    "All'inizio",
+    "Alla fine",
+    "Apri prima una sessione chat.",
+    "Solo bozze: nessun messaggio è stato inviato al modello.",
+    "L'invio può avviare il modello e generare costi. Controlla prima.",
+    "Vengono eliminate solo le bozze, non la coda reale.",
+    "Vengono annullati solo i messaggi in attesa; il lavoro attivo continua.",
+    "Vengono eliminate solo le bozze selezionate.",
+    "Funzionalità di Queue Manager",
+    "Ripeti messaggi 10–500 volte, incolla attività o importa TXT, modifica e cerca bozze, riordina uno o più messaggi tramite trascinamento e invia alla coda nativa OpenCode dopo conferma. Visualizza o annulla i messaggi in attesa senza interrompere quelli attivi.",
+    "pagina",
+    "selezionati",
+    "risultati",
+    "continua",
+    "bozze",
+    "in attesa"
+  ],
+  "pt-BR": [
+    "Fila pendente do OpenCode (trabalho ativo separado). Ordene os rascunhos antes de enviar.",
+    "Atualizar",
+    "Cancelar pendentes selecionados",
+    "Cancelar todos os pendentes",
+    "Carregando fila…",
+    "Nenhuma mensagem pendente.",
+    "Editar",
+    "Salvar",
+    "Duplicar",
+    "Arrastar",
+    "Mover para cima",
+    "Mover para baixo",
+    "Mover para o início",
+    "Mover para o fim",
+    "Abra uma conversa primeiro.",
+    "Apenas rascunhos: nada foi enviado ao modelo.",
+    "O envio pode iniciar trabalho do modelo e gerar custos. Revise antes.",
+    "Somente rascunhos serão apagados; a fila real não muda.",
+    "Somente mensagens pendentes serão canceladas; o trabalho ativo continua.",
+    "Somente os rascunhos selecionados serão excluídos.",
+    "Recursos do Queue Manager",
+    "Repita mensagens 10–500 vezes, cole tarefas ou importe TXT, edite e pesquise rascunhos, reordene uma ou várias mensagens arrastando e solte na fila nativa do OpenCode após confirmar. Veja ou cancele pendentes sem afetar tarefas em execução.",
+    "página",
+    "selecionados",
+    "resultados",
+    "continue",
+    "rascunhos",
+    "pendentes"
+  ],
+  "ru": [
+    "Ожидающая очередь OpenCode (текущие задачи отдельно). Сортируйте черновики до отправки.",
+    "Обновить",
+    "Отменить выбранные ожидающие",
+    "Отменить все ожидающие",
+    "Загрузка очереди…",
+    "Нет ожидающих сообщений.",
+    "Изменить",
+    "Сохранить",
+    "Дублировать",
+    "Перетащить",
+    "Переместить вверх",
+    "Переместить вниз",
+    "В начало",
+    "В конец",
+    "Сначала откройте чат.",
+    "Только черновики; модель ещё ничего не получила.",
+    "Отправка может запустить работу модели и привести к расходам. Проверьте заранее.",
+    "Удаляются только черновики; настоящая очередь сохраняется.",
+    "Отменяются только ожидающие сообщения; текущая работа продолжается.",
+    "Удаляются только выбранные черновики.",
+    "Возможности Queue Manager",
+    "Повторяйте сообщения 10–500 раз, вставляйте задачи или импортируйте TXT, редактируйте и ищите черновики, перетаскивайте отдельные или несколько сообщений и после подтверждения отправляйте их в очередь OpenCode. Просматривайте или отменяйте ожидающие сообщения без остановки текущих задач.",
+    "страница",
+    "выбрано",
+    "совпадений",
+    "продолжай",
+    "черновиков",
+    "ожидает"
+  ],
+  "uk": [
+    "Черга очікування OpenCode (активні завдання окремо). Упорядкуйте чернетки до надсилання.",
+    "Оновити",
+    "Скасувати вибрані очікування",
+    "Скасувати всі очікування",
+    "Завантаження черги…",
+    "Немає повідомлень в очікуванні.",
+    "Редагувати",
+    "Зберегти",
+    "Дублювати",
+    "Перетягнути",
+    "Перемістити вище",
+    "Перемістити нижче",
+    "На початок",
+    "У кінець",
+    "Спершу відкрийте чат.",
+    "Лише чернетки; модель ще нічого не отримала.",
+    "Надсилання може запустити роботу моделі й спричинити витрати. Перевірте спершу.",
+    "Видаляються лише чернетки; реальна черга не змінюється.",
+    "Скасовуються лише очікувані повідомлення; активна робота триває.",
+    "Видаляються лише вибрані чернетки.",
+    "Можливості Queue Manager",
+    "Повторюйте повідомлення 10–500 разів, вставляйте завдання чи імпортуйте TXT, редагуйте й шукайте чернетки, перетягуйте одне або кілька повідомлень і після підтвердження надсилайте їх у чергу OpenCode. Переглядайте або скасовуйте очікування без зупинки активних завдань.",
+    "сторінка",
+    "вибрано",
+    "збігів",
+    "продовжуй",
+    "чернеток",
+    "очікують"
+  ],
+  "pl": [
+    "Kolejka oczekujących OpenCode (trwające zadania osobno). Sortuj szkice przed wysłaniem.",
+    "Odśwież",
+    "Anuluj zaznaczone oczekujące",
+    "Anuluj wszystkie oczekujące",
+    "Ładowanie kolejki…",
+    "Brak oczekujących wiadomości.",
+    "Edytuj",
+    "Zapisz",
+    "Duplikuj",
+    "Przeciągnij",
+    "Przenieś w górę",
+    "Przenieś w dół",
+    "Na początek",
+    "Na koniec",
+    "Najpierw otwórz rozmowę.",
+    "Tylko szkice; nic nie wysłano jeszcze do modelu.",
+    "Wysłanie może uruchomić model i generować koszty. Sprawdź najpierw.",
+    "Usuwane są tylko szkice, prawdziwa kolejka bez zmian.",
+    "Anulowane są tylko oczekujące wiadomości; trwające zadania nadal działają.",
+    "Usuwane są tylko wybrane szkice.",
+    "Funkcje Queue Manager",
+    "Powtarzaj wiadomości 10–500 razy, wklejaj zadania lub importuj TXT, edytuj i wyszukuj szkice, przeciągaj pojedyncze lub grupy wiadomości, a następnie po zatwierdzeniu wysyłaj do kolejki OpenCode. Przeglądaj i anuluj oczekujące wiadomości bez zatrzymywania aktywnych zadań.",
+    "strona",
+    "wybrano",
+    "dopasowań",
+    "kontynuuj",
+    "szkiców",
+    "oczekuje"
+  ],
+  "nl": [
+    "Echte wachtrij van OpenCode (lopende taken apart). Sorteer concepten vóór verzending.",
+    "Vernieuwen",
+    "Geselecteerde wachtenden annuleren",
+    "Alle wachtenden annuleren",
+    "Wachtrij laden…",
+    "Geen wachtende berichten.",
+    "Bewerken",
+    "Opslaan",
+    "Dupliceren",
+    "Slepen",
+    "Omhoog verplaatsen",
+    "Omlaag verplaatsen",
+    "Naar begin",
+    "Naar einde",
+    "Open eerst een chatsessie.",
+    "Alleen concepten; nog niets naar het model verzonden.",
+    "Verzenden kan modelwerk starten en kosten veroorzaken. Controleer vooraf.",
+    "Alleen concepten worden gewist; de echte wachtrij blijft intact.",
+    "Alleen wachtende berichten worden geannuleerd; actief werk gaat door.",
+    "Alleen geselecteerde concepten worden verwijderd.",
+    "Functies van Queue Manager",
+    "Herhaal berichten 10–500 keer, plak taken of importeer TXT, bewerk en doorzoek concepten, versleep één of meerdere berichten en stuur ze na bevestiging naar de native OpenCode-wachtrij. Bekijk of annuleer wachtende berichten zonder actieve taken te stoppen.",
+    "pagina",
+    "geselecteerd",
+    "treffers",
+    "ga door",
+    "concepten",
+    "wachtend"
+  ],
+  "sv": [
+    "OpenCodes väntande kö (pågående arbete separat). Sortera utkast före sändning.",
+    "Uppdatera",
+    "Avbryt markerade väntande",
+    "Avbryt alla väntande",
+    "Läser in kön…",
+    "Inga väntande meddelanden.",
+    "Redigera",
+    "Spara",
+    "Duplicera",
+    "Dra",
+    "Flytta upp",
+    "Flytta ned",
+    "Till början",
+    "Till slutet",
+    "Öppna en chatt först.",
+    "Endast utkast; inget skickas till modellen ännu.",
+    "Att skicka kan starta modellarbete och innebära kostnader. Granska först.",
+    "Bara utkast tas bort; den riktiga kön påverkas inte.",
+    "Bara väntande meddelanden avbryts; pågående arbete fortsätter.",
+    "Bara valda utkast tas bort.",
+    "Queue Managers funktioner",
+    "Upprepa meddelanden 10–500 gånger, klistra in uppgifter eller importera TXT, redigera och sök bland utkast, dra enstaka eller flera meddelanden till rätt ordning och skicka till OpenCodes kö efter bekräftelse. Se och avbryt väntande meddelanden utan att störa pågående uppgifter.",
+    "sida",
+    "markerade",
+    "träffar",
+    "fortsätt",
+    "utkast",
+    "väntar"
+  ],
+  "ja": [
+    "OpenCodeの保留キュー（実行中の処理とは別）。送信前に下書きを並べ替えてください。",
+    "更新",
+    "選択した保留を取消",
+    "保留をすべて取消",
+    "キューを読み込み中…",
+    "保留中のメッセージはありません。",
+    "編集",
+    "保存",
+    "複製",
+    "ドラッグ",
+    "上へ移動",
+    "下へ移動",
+    "先頭へ",
+    "末尾へ",
+    "先にチャットを開いてください。",
+    "下書きのみ。まだモデルには送信されません。",
+    "送信するとモデルの処理が始まり料金が発生する場合があります。内容を確認してください。",
+    "下書きのみ削除。実際のキューには影響しません。",
+    "保留中のメッセージのみ取り消します。実行中の処理は続きます。",
+    "選択した下書きのみ削除されます。",
+    "Queue Managerの機能",
+    "メッセージを10〜500回繰り返し、タスクの貼り付けやTXTの読み込み、下書きの編集・検索、単一または複数メッセージのドラッグで順序を変更し、確認後にOpenCodeのキューへ送信できます。実行中の処理を止めずに保留中のメッセージを確認・取り消せます。",
+    "ページ",
+    "選択中",
+    "一致",
+    "続けて",
+    "下書き",
+    "保留"
+  ],
+  "ko": [
+    "OpenCode 대기 메시지 목록(실행 중 작업과 별도). 보내기 전에 초안 순서를 정하세요.",
+    "새로고침",
+    "선택한 대기 메시지 취소",
+    "모든 대기 메시지 취소",
+    "대기열 불러오는 중…",
+    "대기 메시지가 없습니다.",
+    "편집",
+    "저장",
+    "복제",
+    "끌기",
+    "위로 이동",
+    "아래로 이동",
+    "맨 앞으로",
+    "맨 뒤로",
+    "먼저 채팅 세션을 여세요.",
+    "초안만 준비됩니다. 모델에는 아직 전송하지 않습니다.",
+    "전송 시 모델 작업이 시작되어 비용이 발생할 수 있습니다. 먼저 확인하세요.",
+    "초안만 지우며 실제 대기열은 그대로 둡니다.",
+    "대기 메시지만 취소합니다. 실행 중인 작업은 계속됩니다.",
+    "선택한 초안만 삭제됩니다.",
+    "Queue Manager 기능",
+    "메시지를 10~500회 반복하고 작업 목록을 붙여넣거나 TXT를 가져와 초안을 편집·검색하고, 하나 또는 여러 메시지를 끌어 순서를 바꾼 뒤 확인하고 OpenCode 대기열로 전송합니다. 진행 중인 작업은 유지한 채 대기 메시지를 확인하거나 취소할 수 있습니다.",
+    "페이지",
+    "선택",
+    "일치",
+    "계속해",
+    "초안",
+    "대기"
+  ],
+  "zh-CN": [
+    "OpenCode 待处理队列（与运行中的任务分开）。请先整理草稿再发送。",
+    "刷新",
+    "取消选中的待处理消息",
+    "取消所有待处理消息",
+    "正在加载队列…",
+    "没有待处理消息。",
+    "编辑",
+    "保存",
+    "复制",
+    "拖动",
+    "上移",
+    "下移",
+    "移至开头",
+    "移至末尾",
+    "请先打开聊天会话。",
+    "仅保存草稿，尚未发送给模型。",
+    "发送后可能启动模型工作并产生费用，请先检查。",
+    "仅清空草稿，不影响实际队列。",
+    "仅取消待处理消息，不停止正在运行的任务。",
+    "仅删除选中的草稿。",
+    "Queue Manager 功能",
+    "将消息重复 10–500 次，粘贴任务或导入 TXT，编辑和搜索草稿，通过拖放调整单条或多条消息的顺序，并在确认后发送到 OpenCode 原生队列。可以查看或取消待处理消息，不会中断运行中的任务。",
+    "页",
+    "已选",
+    "匹配",
+    "继续",
+    "草稿",
+    "待处理"
+  ],
+  "ar": [
+    "قائمة انتظار OpenCode الفعلية (العمل الجاري منفصل). رتّب المسودات قبل الإرسال.",
+    "تحديث",
+    "إلغاء المحدد من المنتظر",
+    "إلغاء كل المنتظر",
+    "جارٍ تحميل القائمة…",
+    "لا توجد رسائل منتظرة.",
+    "تعديل",
+    "حفظ",
+    "تكرار نسخة",
+    "سحب",
+    "للأعلى",
+    "للأسفل",
+    "إلى البداية",
+    "إلى النهاية",
+    "افتح جلسة محادثة أولًا.",
+    "مسودات فقط؛ لم يُرسل شيء إلى النموذج بعد.",
+    "قد يبدأ الإرسال عمل النموذج وتترتب عليه رسوم. راجع الرسائل أولًا.",
+    "ستُمسح المسودات فقط؛ تبقى قائمة الانتظار الفعلية كما هي.",
+    "تُلغى الرسائل المنتظرة فقط؛ يستمر العمل الجاري.",
+    "ستُحذف المسودات المحددة فقط.",
+    "ميزات Queue Manager",
+    "كرّر الرسائل من 10 إلى 500 مرة، والصق المهام أو استورد TXT، وعدّل المسودات وابحث فيها، وأعد ترتيب رسالة واحدة أو عدة رسائل بالسحب والإفلات، ثم أرسلها إلى قائمة OpenCode بعد التأكيد. اعرض الرسائل المنتظرة أو ألغها دون إيقاف العمل الجاري.",
+    "صفحة",
+    "محدد",
+    "مطابق",
+    "تابع",
+    "مسودات",
+    "منتظر"
+  ],
+  "hi": [
+    "OpenCode की प्रतीक्षारत कतार (चल रहा काम अलग)। भेजने से पहले ड्राफ्ट क्रम बदलें।",
+    "ताज़ा करें",
+    "चयनित लंबित रद्द करें",
+    "सभी लंबित रद्द करें",
+    "कतार लोड हो रही है…",
+    "कोई लंबित संदेश नहीं।",
+    "संपादित करें",
+    "सहेजें",
+    "प्रतिलिपि",
+    "खींचें",
+    "ऊपर ले जाएँ",
+    "नीचे ले जाएँ",
+    "शुरू में",
+    "अंत में",
+    "पहले चैट सत्र खोलें।",
+    "केवल ड्राफ्ट; मॉडल को अभी कुछ नहीं भेजा गया।",
+    "भेजने से मॉडल का काम शुरू हो सकता है और लागत लग सकती है। पहले जाँचें।",
+    "केवल ड्राफ्ट मिटेंगे; असली कतार नहीं बदलेगी।",
+    "केवल लंबित संदेश रद्द होंगे; चालू काम जारी रहेगा।",
+    "केवल चुने हुए ड्राफ्ट मिटेंगे।",
+    "Queue Manager की सुविधाएँ",
+    "संदेशों को 10–500 बार दोहराएँ, कार्य चिपकाएँ या TXT आयात करें, ड्राफ्ट संपादित और खोजें, एक या कई संदेश खींचकर क्रम बदलें, फिर पुष्टि करके OpenCode की मूल कतार में भेजें। चल रहे कार्य को रोके बिना लंबित संदेश देखें या रद्द करें।",
+    "पृष्ठ",
+    "चयनित",
+    "मिलान",
+    "जारी रखो",
+    "ड्राफ्ट",
+    "लंबित"
+  ],
+  "id": [
+    "Antrean menunggu OpenCode (tugas aktif terpisah). Urutkan draf sebelum mengirim.",
+    "Segarkan",
+    "Batalkan pendings terpilih",
+    "Batalkan semua yang menunggu",
+    "Memuat antrean…",
+    "Tidak ada pesan menunggu.",
+    "Edit",
+    "Simpan",
+    "Duplikat",
+    "Seret",
+    "Pindah ke atas",
+    "Pindah ke bawah",
+    "Ke awal",
+    "Ke akhir",
+    "Buka sesi obrolan terlebih dahulu.",
+    "Hanya draf; belum ada pesan yang dikirim ke model.",
+    "Mengirim dapat memulai kerja model dan menimbulkan biaya. Periksa dahulu.",
+    "Hanya draf yang dihapus; antrean asli tetap.",
+    "Hanya pesan yang menunggu dibatalkan; pekerjaan aktif berlanjut.",
+    "Hanya draf terpilih yang dihapus.",
+    "Fitur Queue Manager",
+    "Ulangi pesan 10–500 kali, tempel tugas atau impor TXT, edit dan cari draf, atur ulang satu atau banyak pesan dengan seret dan lepas, lalu kirim ke antrean bawaan OpenCode setelah konfirmasi. Lihat atau batalkan pesan menunggu tanpa mengganggu tugas aktif.",
+    "halaman",
+    "dipilih",
+    "cocok",
+    "lanjutkan",
+    "draf",
+    "menunggu"
+  ],
+  "vi": [
+    "Hàng đợi đang chờ của OpenCode (tác vụ đang chạy tách riêng). Sắp xếp nháp trước khi gửi.",
+    "Làm mới",
+    "Hủy các mục chờ đã chọn",
+    "Hủy mọi mục đang chờ",
+    "Đang tải hàng đợi…",
+    "Không có tin nhắn đang chờ.",
+    "Sửa",
+    "Lưu",
+    "Nhân bản",
+    "Kéo",
+    "Di chuyển lên",
+    "Di chuyển xuống",
+    "Lên đầu",
+    "Xuống cuối",
+    "Hãy mở phiên trò chuyện trước.",
+    "Chỉ là bản nháp; chưa gửi gì đến mô hình.",
+    "Gửi có thể kích hoạt mô hình và phát sinh phí. Hãy kiểm tra trước.",
+    "Chỉ xóa bản nháp, không thay đổi hàng đợi thực.",
+    "Chỉ hủy tin nhắn đang chờ; tác vụ đang chạy vẫn tiếp tục.",
+    "Chỉ xóa bản nháp đã chọn.",
+    "Tính năng Queue Manager",
+    "Lặp tin nhắn 10–500 lần, dán tác vụ hoặc nhập TXT, sửa và tìm kiếm bản nháp, kéo thả một hay nhiều tin nhắn để đổi thứ tự rồi xác nhận gửi vào hàng đợi OpenCode. Xem hoặc hủy tin nhắn đang chờ mà không dừng tác vụ đang chạy.",
+    "trang",
+    "đã chọn",
+    "khớp",
+    "tiếp tục",
+    "bản nháp",
+    "đang chờ"
+  ],
+  "fa": [
+    "صف واقعی OpenCode (کارهای در حال اجرا جدا هستند). پیش‌نویس‌ها را قبل از ارسال مرتب کنید.",
+    "تازه‌سازی",
+    "لغو موارد انتخابی در انتظار",
+    "لغو همهٔ موارد در انتظار",
+    "بارگذاری صف…",
+    "پیام در انتظاری وجود ندارد.",
+    "ویرایش",
+    "ذخیره",
+    "تکثیر",
+    "کشیدن",
+    "انتقال به بالا",
+    "انتقال به پایین",
+    "به ابتدا",
+    "به انتها",
+    "ابتدا یک گفت‌وگو باز کنید.",
+    "فقط پیش‌نویس؛ هنوز چیزی به مدل فرستاده نشده است.",
+    "ارسال ممکن است اجرای مدل را آغاز کند و هزینه داشته باشد. ابتدا بررسی کنید.",
+    "فقط پیش‌نویس‌ها پاک می‌شوند؛ صف واقعی تغییر نمی‌کند.",
+    "فقط پیام‌های منتظر لغو می‌شوند؛ کار جاری ادامه می‌یابد.",
+    "فقط پیش‌نویس‌های انتخاب‌شده حذف می‌شوند.",
+    "امکانات Queue Manager",
+    "پیام‌ها را ۱۰ تا ۵۰۰ بار تکرار کنید، کارها را جای‌گذاری یا TXT وارد کنید، پیش‌نویس‌ها را ویرایش و جست‌وجو کنید، یک یا چند پیام را با کشیدن مرتب کنید و پس از تأیید به صف OpenCode بفرستید. پیام‌های منتظر را بدون توقف کارهای جاری ببینید یا لغو کنید.",
+    "صفحه",
+    "انتخاب‌شده",
+    "مطابق",
+    "ادامه بده",
+    "پیش‌نویس",
+    "منتظر"
+  ]
+};
+const DETAIL_LABELS = Object.fromEntries(
+  Object.entries(rows).map(([lang, values]) => [lang,
+    Object.fromEntries(DETAIL_KEYS.map((key, index) => [key, values[index]]))
+  ])
+);
+return { DETAIL_KEYS, DETAIL_LABELS };
+})();
+
+// src/i18n/index.mjs
+const __oqmI18n = (() => {
+const { UI_LABELS, UI_KEYS } = __oqmLabels;
+const { DETAIL_LABELS, DETAIL_KEYS } = __oqmDetails;
+
+const LANGUAGE_OPTIONS = Object.freeze([
+  { code: "auto", name: "🌐 Auto / Otomatik" },
+  { code: "tr", name: "Türkçe" },
+  { code: "en", name: "English" },
+  { code: "de", name: "Deutsch" },
+  { code: "fr", name: "Français" },
+  { code: "es", name: "Español" },
+  { code: "it", name: "Italiano" },
+  { code: "pt-BR", name: "Português (Brasil)" },
+  { code: "ru", name: "Русский" },
+  { code: "uk", name: "Українська" },
+  { code: "pl", name: "Polski" },
+  { code: "nl", name: "Nederlands" },
+  { code: "sv", name: "Svenska" },
+  { code: "ja", name: "日本語" },
+  { code: "ko", name: "한국어" },
+  { code: "zh-CN", name: "简体中文" },
+  { code: "ar", name: "العربية" },
+  { code: "hi", name: "हिन्दी" },
+  { code: "id", name: "Bahasa Indonesia" },
+  { code: "vi", name: "Tiếng Việt" },
+  { code: "fa", name: "فارسی" },
+]);
+
+const SUPPORTED_LANGUAGES = Object.freeze(LANGUAGE_OPTIONS.filter((entry) => entry.code !== "auto").map((entry) => entry.code));
+const REQUIRED_KEYS = Object.freeze([...UI_KEYS, ...DETAIL_KEYS]);
+
+const fallback = {
+  en: {
+    "title": "Queue Manager",
+    "error.title": "Queue Manager error",
+    "error.prefix": "Error",
+    "error.countEmpty": "Repeat count cannot be blank.",
+    "error.countRange": "Repeat count must be between 1 and {max}.",
+    "error.linesEmpty": "Add at least one non-empty line.",
+    "error.linesMax": "Maximum {max} lines per import.",
+    "error.draftsMax": "Maximum {max} drafts per session.",
+    "error.messageEmpty": "Message cannot be blank.",
+    "error.draftsLoading": "Drafts are still loading. Try again.",
+    "error.sessionChanged": "Session changed; stopped sending.",
+    "error.draftsChanged": "Draft list changed during sending; stopped.",
+    "error.dragChanged": "Drafts changed while dragging. Try again.",
+    "error.listChanged": "Draft list changed. Try again.",
+    "error.sessionShort": "Session changed.",
+  },
+  tr: {
+    "title": "Queue Manager",
+    "error.title": "Queue Manager hatası",
+    "error.prefix": "Hata",
+    "error.countEmpty": "Tekrar sayısı boş olamaz.",
+    "error.countRange": "Tekrar sayısı 1-{max} olmalı.",
+    "error.linesEmpty": "Liste boş. Her satıra bir mesaj yaz.",
+    "error.linesMax": "Bir seferde en fazla {max} satır.",
+    "error.draftsMax": "Bir oturumda en fazla {max} taslak tutulabilir.",
+    "error.messageEmpty": "Mesaj boş olamaz.",
+    "error.draftsLoading": "Taslaklar henüz yüklenmedi; yeniden dene.",
+    "error.sessionChanged": "Oturum değişti; gönderim durduruldu.",
+    "error.draftsChanged": "Taslak gönderim sırasında değişti; gönderim durduruldu.",
+    "error.dragChanged": "Liste sürükleme sırasında değişti. Yeniden dene.",
+    "error.listChanged": "Liste değişti; tekrar dene.",
+    "error.sessionShort": "Oturum değişti.",
+  },
+};
+const catalog = {};
+for (const code of SUPPORTED_LANGUAGES) {
+  catalog[code] = Object.freeze({
+    ...UI_LABELS[code],
+    ...DETAIL_LABELS[code],
+    ...fallback[code],
+    title: "Queue Manager",
+    "panel.title": "Queue Manager",
+    "command.open": UI_LABELS[code].open,
+  });
+}
+const MESSAGES = Object.freeze(catalog);
+
+function normalizeLocale(input) {
+  const locale = String(input || "").trim().replace(/_/g, "-").toLowerCase();
+  if (locale === "pt" || locale.startsWith("pt-")) return "pt-BR";
+  if (locale === "zh" || locale.startsWith("zh-hans") || locale.startsWith("zh-cn") || locale.startsWith("zh-sg")) return "zh-CN";
+  const primary = locale.split("-")[0];
+  return SUPPORTED_LANGUAGES.includes(primary) ? primary : "en";
+}
+
+function resolveLocale(choice, hostLocale) {
+  return choice && choice !== "auto" && SUPPORTED_LANGUAGES.includes(choice)
+    ? choice : normalizeLocale(hostLocale);
+}
+
+function isRtl(locale) {
+  return locale === "ar" || locale === "fa";
+}
+
+function translate(locale, key, params = {}) {
+  const language = normalizeLocale(locale);
+  const text = MESSAGES[language]?.[key] ?? MESSAGES.en[key] ?? key;
+  return text.replace(/\{([a-zA-Z][a-zA-Z0-9]*)\}/g, (_, token) =>
+    Object.prototype.hasOwnProperty.call(params, token) ? String(params[token]) : "{" + token + "}");
+}
+return { LANGUAGE_OPTIONS, SUPPORTED_LANGUAGES, REQUIRED_KEYS, MESSAGES, normalizeLocale, resolveLocale, isRtl, translate };
+})();
+
+// src/gui-experimental.mjs
+const __oqmGUI = (() => {
+/**
+ * OpenCode v2 Desktop GUI Queue Manager.
+ * Source entry for the official @opencode/plugin/gui/vite preset.
+ * Vite emits one CommonJS bundle in dist/gui-experimental.cjs.
+ * The Desktop host provides the shared GUI SDK, Effect and Solid runtime.
+ * The npm consumer does not need Vite or any GUI build dependencies.
+ */
+const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gui");
 const { Schema } = require("effect");
 const { createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
+const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
+const { isCancelableUserPrompt } = __oqmCore;
+const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
 const MAX_DRAFTS = 2000;
 const MAX_IMPORT = 1000;
 const PER_PAGE = 75;
 const DRAFT_SCHEMA = Schema.Struct({ items: Schema.Array(Schema.String) });
-const tr = {
-  title: "Queue Manager",
-  command: "Queue Manager panelini aç",
-};
-
-function assertRepeat(raw) {
-  if (String(raw).trim() === "") throw new Error("Tekrar sayısı boş olamaz.");
+function assertRepeat(raw, t) {
+  if (String(raw).trim() === "") throw new Error(t("error.countEmpty"));
   const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_REPEAT) throw new Error(`Tekrar sayısı 1-${MAX_REPEAT} olmalı.`);
+  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_REPEAT) throw new Error(t("error.countRange", { max: MAX_REPEAT }));
   return n;
 }
-function parseLines(raw) {
+function parseLines(raw, t) {
   const lines = String(raw ?? "").replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  if (!lines.length) throw new Error("Liste boş. Her satıra bir mesaj yaz.");
-  if (lines.length > MAX_IMPORT) throw new Error(`Bir seferde en fazla ${MAX_IMPORT} satır.`);
+  if (!lines.length) throw new Error(t("error.linesEmpty"));
+  if (lines.length > MAX_IMPORT) throw new Error(t("error.linesMax", { max: MAX_IMPORT }));
   return lines;
 }
-function limitDrafts(next) {
-  if (next.length > MAX_DRAFTS) throw new Error(`Bir oturumda en fazla ${MAX_DRAFTS} taslak tutulabilir.`);
+function limitDrafts(next, t) {
+  if (next.length > MAX_DRAFTS) throw new Error(t("error.draftsMax", { max: MAX_DRAFTS }));
   return next;
 }
 function summary(raw, max = 135) {
   const value = String(raw ?? "").replace(/\s+/g, " ").trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
-}
-// Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
-function isCancelableUserPrompt(item) {
-  if (item?.type !== "user" || item.delivery !== "queue") return false;
-  const metadata = item.payload?.metadata;
-  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }
 
 function asMessage(item) {
@@ -70,7 +1660,14 @@ const css = `
 .oqm-root input, .oqm-root textarea, .oqm-root select { color:inherit; background:var(--surface-raised,var(--background-base,#202026)); border:1px solid var(--border-base,#44444c); border-radius:6px; font:inherit; font-size:12px; padding:7px; min-width:0; max-width:100%; }
 .oqm-root input[type=checkbox] { flex:none; accent-color:var(--text-accent,#76b0ff); }
 .oqm-root textarea { display:block; width:100%; min-height:65px; resize:vertical; }
-.oqm-root button { cursor:pointer; color:inherit; background:var(--surface-raised,#2a2a30); border:1px solid var(--border-base,#484852); border-radius:6px; font:inherit; font-size:12px; padding:6px 9px; }
+.oqm-root button { cursor:pointer; color:inherit; background:var(--surface-raised,#2a2a30); border:1px solid var(--border-base,#484852); border-radius:6px; font:inherit; font-size:12px; padding:6px 9px; overflow-wrap:anywhere; }
+.oqm-root[dir="rtl"] { direction:rtl; }
+.oqm-language { justify-content:flex-end; margin:0 0 8px; gap:10px; }
+.oqm-language label { flex:0 1 auto; }
+.oqm-root .oqm-locale { min-width:135px; max-width:215px; flex:1 1 145px; }
+.oqm-feature { margin:0 0 10px; padding:6px 10px; border:1px solid var(--border-base,#414149); border-radius:8px; }
+.oqm-feature summary { cursor:pointer; font-weight:600; font-size:12px; }
+.oqm-feature p { margin:7px 0 4px; line-height:1.6; overflow-wrap:anywhere; }
 .oqm-root button:hover:not(:disabled) { filter:brightness(1.15); }
 .oqm-root button:disabled { opacity:.4; cursor:not-allowed; }
 .oqm-root button.oqm-primary { border-color:var(--text-accent,#6da4ed); }
@@ -83,6 +1680,15 @@ const css = `
 .oqm-list { max-height:55vh; overflow:auto; border:1px solid var(--border-base,#393942); border-radius:6px; }
 .oqm-item { padding:8px 6px; display:flex; gap:8px; align-items:start; border-bottom:1px solid var(--border-weak,#34343b); }
 .oqm-item:last-child { border-bottom:none; }
+.oqm-item[aria-selected=true] { background:var(--surface-raised,#2a2a30); }
+.oqm-item.oqm-drop-before { box-shadow: inset 0 3px var(--text-accent,#76b0ff); }
+.oqm-item.oqm-drop-after { box-shadow: inset 0 -3px var(--text-accent,#76b0ff); }
+.oqm-drag-handle { cursor:grab !important; flex:none; padding:6px 5px !important; touch-action:manipulation; user-select:none; }
+.oqm-drag-handle:active { cursor:grabbing !important; }
+.oqm-bulk-actions { background:var(--surface-raised,#242429); border-radius:6px; padding:5px; }
+.oqm-bulk-actions button { white-space:nowrap; }
+.oqm-item .oqm-row { margin:0; }
+.oqm-item:focus-within { outline:1px solid var(--text-accent,#76b0ff); outline-offset:-1px; }
 .oqm-index { font-variant-numeric:tabular-nums; font-size:11px; color:var(--text-muted,#97979d); width:32px; flex:none; }
 .oqm-content { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; line-height:1.55; flex:1; }
 .oqm-muted { color:var(--text-muted,#999); }
@@ -115,6 +1721,26 @@ function QueueView(ctx, props) {
   // props.session MUST be read reactively: the same panel may stay mounted
   // while the host routes from one session to another.
   const session = () => props.session;
+  // Host IPC-backed global preferences survive restarts and all sessions.
+  const preferences = ctx.storage.store("queue-manager.preferences.v1", {
+    schema: Schema.Struct({ locale: Schema.String }),
+    initial: { locale: "auto" },
+    scope: "global",
+  });
+  const languageChoice = () => {
+    const value = preferences.value?.locale;
+    return LANGUAGE_OPTIONS.some(({ code }) => code === value) ? value : "auto";
+  };
+  const language = () => resolveLocale(languageChoice(), ctx.locale?.locale?.() ?? "tr");
+  const t = (key, params) => translate(language(), key, params);
+  const localized = [];
+  const localize = (node, key, property = "textContent") => {
+    const update = () => { node[property] = t(key); };
+    update();
+    localized.push(update);
+    return node;
+  };
+  const langButton = (key, handler, style) => localize(button(t(key), handler, style), key);
   const draftStore = createMemo(() => ctx.storage.store("queue-manager.drafts.v2", {
     schema: DRAFT_SCHEMA,
     initial: { items: [] },
@@ -134,16 +1760,18 @@ function QueueView(ctx, props) {
   const sameSession = (ref) => !disposed && !!ref && session()?.key === ref.key;
   const sameRows = (snapshot, rows) => snapshot.length === rows.length && snapshot.every((value, index) => value === rows[index]);
   const assertDraftScope = (ref, snapshot) => {
-    if (!sameSession(ref)) throw new Error("Oturum değişti; işlem durduruldu.");
-    if (snapshot && !sameRows(snapshot, current())) throw new Error("Taslak listesi değişti; tekrar dene.");
+    if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
+    if (snapshot && !sameRows(snapshot, current())) throw new Error(t("error.draftsChanged"));
   };
+  let dragged = null;
+  let highlightedDrop = null;
   const current = () => [...(draftStore().value?.items ?? [])];
   const save = (rows) => {
-    if (!draftStore().ready()) throw new Error("Taslaklar henüz yüklenmedi; yeniden dene.");
-    return draftStore().set({ items: limitDrafts(rows) });
+    if (!draftStore().ready()) throw new Error(t("error.draftsLoading"));
+    return draftStore().set({ items: limitDrafts(rows, t) });
   };
   const clearSelection = () => { setSelected([]); setPage(0); };
-  const error = (err) => { setStatus(`Hata: ${errorMessage(err)}`); ctx.toast.show({ title: "Queue Manager hatası", description: errorMessage(err), variant: "error" }); };
+  const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
   async function refreshInbox(ref = session()) {
@@ -169,15 +1797,19 @@ function QueueView(ctx, props) {
     if (busy() || !sameSession(ref)) return;
     setBusy(true);
     try {
-      const n = assertRepeat(count.value);
+      const n = assertRepeat(count.value, t);
       const text = content.value.trim();
-      if (!text) throw new Error("Mesaj boş olamaz.");
-      const ok = await ctx.dialogs.confirm({ title: "Mesajları taslağa ekle", description: `${n} adet “${summary(text, 70)}” eklenecek. Henüz AI'ya gönderilmeyecek.`, confirm: "Taslağa ekle" });
+      if (!text) throw new Error(t("error.messageEmpty"));
+      const ok = await ctx.dialogs.confirm({
+        title: t("addDraft"),
+        description: `${n} × “${summary(text, 70)}”. ${t("stageSafety")}`,
+        confirm: t("addDraft"),
+      });
       if (!ok) return;
       assertDraftScope(ref);
       await save([...current(), ...Array(n).fill(text)]);
       clearSelection();
-      notice(`${n} mesaj taslağa eklendi.`);
+      notice(`${n} ${t("draftWord")} ✓`);
     } catch (err) { if (!disposed) error(err); }
     finally { setBusy(false); }
   }
@@ -185,11 +1817,11 @@ function QueueView(ctx, props) {
     if (busy() || !sameSession(ref)) return;
     setBusy(true);
     try {
-      const rows = parseLines(raw);
+      const rows = parseLines(raw, t);
       assertDraftScope(ref);
       await save([...current(), ...rows]);
       clearSelection();
-      notice(`${rows.length} satır eklendi.`);
+      notice(`${rows.length} ${t("draftWord")} ✓`);
     } catch (err) { if (!disposed) error(err); }
     finally { setBusy(false); }
   }
@@ -211,28 +1843,28 @@ function QueueView(ctx, props) {
     let sent = 0;
     try {
       const ok = await ctx.dialogs.confirm({
-      title: "Gerçek kuyruğa gönder",
-      description: `${rows.length} mesaj ${ref.id} oturumuna sırayla eklenecek. İşlem başlayabilir ve model maliyeti oluşturabilir.`,
-      confirm: "Kuyruğa aktar",
+      title: t("sendAll"),
+      description: `${rows.length} → ${ref.id}. ${t("sendSafety")}`,
+      confirm: t("sendAll"),
     });
       if (!ok) return;
       while (sent < rows.length) {
         // Do not accidentally send into a different routed session.
-        if (!sameSession(ref)) throw new Error("Oturum değişti; gönderim durduruldu.");
+        if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         const currentRows = [...(store.value?.items ?? [])];
-        if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error("Taslak gönderim sırasında değişti; gönderim durduruldu.");
+        if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
         await ref.server.client.session.prompt({ sessionID: ref.id, text: rows[sent], delivery: "queue" });
         // Checkpoint after acceptance. A hard crash between these two calls may duplicate one item.
         // Keep the original session's handle even when navigation happened during admission.
         sent += 1;
         const latestRows = store.value?.items ?? [];
-        if (!store.ready() || latestRows.length !== currentRows.length || latestRows.some((value, index) => value !== currentRows[index])) throw new Error("Taslak gönderim sırasında değişti; gönderim durduruldu.");
+        if (!store.ready() || latestRows.length !== currentRows.length || latestRows.some((value, index) => value !== currentRows[index])) throw new Error(t("error.draftsChanged"));
         await store.set({ items: currentRows.slice(1) });
-        if (sent % 10 === 0) setStatus(`${sent}/${rows.length} mesaj kuyruğa eklendi…`);
+        if (sent % 10 === 0) setStatus(`${sent}/${rows.length} ${t("pendingWord")}…`);
       }
       if (sameSession(ref)) clearSelection();
-      notice(`${sent} mesaj gerçek OpenCode kuyruğuna eklendi.`);
-    } catch (err) { error(new Error(`${sent} mesaj aktarıldı. ${errorMessage(err)}`)); }
+      notice(`${sent} ${t("pendingWord")} ✓`);
+    } catch (err) { error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
     finally { setBusy(false); await refreshInbox(); }
   }
 
@@ -244,25 +1876,86 @@ function QueueView(ctx, props) {
     if (old === undefined) return;
     setBusy(true);
     try {
-      const text = await ctx.dialogs.prompt({ title: `#${index + 1} mesajını düzenle`, value: old, submit: "Kaydet" });
+      const text = await ctx.dialogs.prompt({ title: `#${index + 1} · ${t("edit")}`, value: old, submit: t("save") });
       if (!text?.trim()) return;
       assertDraftScope(ref, snapshot);
       const rows = current();
-    if (rows[index] !== old) return error(new Error("Liste değişti; tekrar dene."));
+    if (rows[index] !== old) return error(new Error(t("error.listChanged")));
       rows[index] = text.trim();
       await save(rows);
     } catch (err) { if (!disposed) error(err); }
     finally { setBusy(false); }
   }
+  // Publish has no native reorder API: only staged drafts may move.
+  function commitOrder(result) {
+    if (busy() || !result.changed) return;
+    try {
+      save(result.items);
+      setSelected(result.selected);
+      // Unfilter after a move so the new position is visible and unambiguous.
+      if (search()) { setSearch(""); searchBox.value = ""; }
+      setPage(Math.floor((result.selected[0] ?? 0) / PER_PAGE));
+    } catch (err) { error(err); }
+  }
   function reorder(index, target) {
+    const rows = current();
+    if (busy() || index < 0 || index >= rows.length || target < 0 || target >= rows.length) return;
+    commitOrder(dropSelected(rows, [index], target, target > index ? "after" : "before"));
+  }
+  function selectedOrder(mode) {
     if (busy()) return;
     const rows = current();
-    if (index < 0 || index >= rows.length || target < 0 || target >= rows.length) return;
-    const [moved] = rows.splice(index, 1);
-    rows.splice(target, 0, moved);
-    save(rows);
-    setSelected([target]);
-    setPage(Math.floor(target / PER_PAGE));
+    const selection = selected();
+    const result = mode === "up" || mode === "down"
+      ? shiftSelected(rows, selection, mode)
+      : moveSelectedToEdge(rows, selection, mode);
+    commitOrder(result);
+  }
+  function clearDropMarker() {
+    if (highlightedDrop) {
+      highlightedDrop.classList?.remove("oqm-drop-before", "oqm-drop-after");
+      highlightedDrop = null;
+    }
+  }
+  function dragPlacement(event, item) {
+    const rect = item.getBoundingClientRect?.();
+    return rect && Number.isFinite(event.clientY)
+      && event.clientY >= rect.top + rect.height / 2 ? "after" : "before";
+  }
+  function prepareDrag(event, index) {
+    if (busy()) { event.preventDefault(); return; }
+    const rows = current();
+    const selection = selected().includes(index) ? selected() : [index];
+    dragged = { selection, rows, sessionKey: session()?.key };
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", "queue-manager-drafts");
+    }
+  }
+  function finishDrag() { dragged = null; clearDropMarker(); }
+  function previewDrop(event, item) {
+    if (!dragged || busy()) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const placement = dragPlacement(event, item);
+    if (highlightedDrop !== item) clearDropMarker();
+    highlightedDrop = item;
+    item.classList?.toggle("oqm-drop-before", placement === "before");
+    item.classList?.toggle("oqm-drop-after", placement === "after");
+  }
+  function dropOn(event, index, item) {
+    if (!dragged) return;
+    event.preventDefault();
+    const from = dragged;
+    const position = dragPlacement(event, item);
+    finishDrag();
+    if (busy() || from.sessionKey !== session()?.key) return;
+    const rows = current();
+    if (rows.length !== from.rows.length || rows.some((value, i) => value !== from.rows[i])) {
+      error(new Error(t("error.dragChanged")));
+      return;
+    }
+    commitOrder(dropSelected(rows, from.selection, index, position));
   }
   async function deleteSelected() {
     const ref = session();
@@ -272,7 +1965,10 @@ function QueueView(ctx, props) {
     if (!ids.length) return;
     setBusy(true);
     try {
-      const ok = await ctx.dialogs.confirm({ title: "Taslak mesajları sil", description: `${ids.length} seçili taslak mesajı silinsin mi?`, confirm: "Sil", danger: true });
+      const ok = await ctx.dialogs.confirm({
+      title: t("deleteSelected"), description: `${ids.length}. ${t("deleteSafety")}`,
+      confirm: t("deleteSelected"), danger: true,
+    });
       if (!ok) return;
       assertDraftScope(ref, snapshot);
       const keep = new Set(ids);
@@ -287,7 +1983,10 @@ function QueueView(ctx, props) {
     if (busy() || !sameSession(ref) || !snapshot.length) return;
     setBusy(true);
     try {
-      const ok = await ctx.dialogs.confirm({ title: "Bütün taslakları temizle", description: `${current().length} taslak silinecek. Gerçek kuyruk değişmez.`, confirm: "Taslakları temizle", danger: true });
+      const ok = await ctx.dialogs.confirm({
+      title: t("clearAll"), description: `${current().length}. ${t("clearSafety")}`,
+      confirm: t("clearAll"), danger: true,
+    });
       if (!ok) return;
       assertDraftScope(ref, snapshot);
       await save([]);
@@ -305,19 +2004,23 @@ function QueueView(ctx, props) {
     setBusy(true);
     let removed = 0;
     try {
-      const ok = await ctx.dialogs.confirm({ title: "Gerçek kuyruğu temizle", description: `${items.length} bekleyen kullanıcı mesajı iptal edilecek. Çalışan görev durdurulmaz.`, confirm: "Mesajları iptal et", danger: true });
+      const ok = await ctx.dialogs.confirm({
+      title: t(all ? "cancelAll" : "cancelSelected"),
+      description: `${items.length}. ${t("cancelSafety")}`,
+      confirm: t(all ? "cancelAll" : "cancelSelected"), danger: true,
+    });
       if (!ok) return;
-      if (!sameSession(ref)) throw new Error("Oturum değişti; gönderim durduruldu.");
+      if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
       const live = await ref.server.client.session.inbox.list({ sessionID: ref.id });
       const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
         if (!cancelable.has(item.id)) continue;
-        if (!sameSession(ref)) throw new Error("Oturum değişti.");
+        if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
         await ref.server.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id });
         removed++;
       }
-      notice(`${removed} bekleyen mesaj için iptal gönderildi.`);
-    } catch (err) { error(new Error(`${removed} mesaj iptal edildi. ${errorMessage(err)}`)); }
+      notice(`${removed} ${t("pendingWord")} ×`);
+    } catch (err) { error(new Error(`${removed} ${t("pendingWord")}. ${errorMessage(err)}`)); }
     finally { setBusy(false); if (sameSession(ref)) setPendingSelected([]); await refreshInbox(); }
   }
 
@@ -327,67 +2030,112 @@ function QueueView(ctx, props) {
   const countLabel = element("span", "oqm-sub");
   heading.append(countLabel);
   root.append(heading);
-  root.append(element("div", "oqm-sub", "Desktop · Oturuma özel taslaklar · Yerel kuyruk"));
+  const languageBar = element("div", "oqm-row oqm-language");
+  const languageLabel = localize(element("label", "oqm-sub"), "language");
+  const languageSelect = element("select", "oqm-locale");
+  languageSelect.setAttribute("aria-label", t("language"));
+  for (const entry of LANGUAGE_OPTIONS) {
+    const option = element("option", "", entry.name);
+    option.value = entry.code;
+    languageSelect.append(option);
+  }
+  languageSelect.value = languageChoice();
+  languageSelect.addEventListener("change", () => {
+    if (!LANGUAGE_OPTIONS.some(({ code }) => code === languageSelect.value)) return;
+    preferences.set({ locale: languageSelect.value });
+  });
+  languageBar.append(languageLabel, languageSelect);
+  root.append(languageBar);
+  root.append(localize(element("div", "oqm-sub"), "subtitle"));
+  const feature = element("details", "oqm-feature");
+  const featureTitle = localize(element("summary"), "featureTitle");
+  const featureBody = localize(element("p", "oqm-sub"), "featureBody");
+  feature.append(featureTitle, featureBody);
+  root.append(feature);
   const tabs = element("div", "oqm-row");
-  const draftTab = button("Taslak liste", () => setSection("draft"), "oqm-tab");
-  const nativeTab = button("Gerçek kuyruk", () => { setSection("native"); void refreshInbox(); }, "oqm-tab");
+  const draftTab = langButton("drafts", () => setSection("draft"), "oqm-tab");
+  const nativeTab = langButton("native", () => { setSection("native"); void refreshInbox(); }, "oqm-tab");
   tabs.append(draftTab, nativeTab); root.append(tabs);
 
   const repeatSection = element("div", "oqm-section");
-  repeatSection.append(element("div", "oqm-sub", "Aynı mesajı N kez oluştur"));
+  repeatSection.append(localize(element("div", "oqm-sub"), "repeat"));
   const repeatRow = element("div", "oqm-row");
-  const count = input("number", "Adet", "oqm-number"); count.min = "1"; count.max = "500"; count.step = "1"; count.value = "100"; count.title = "Tekrar sayısı";
+  const count = input("number", "", "oqm-number"); count.min = "1"; count.max = "500"; count.step = "1"; count.value = "100"; localize(count, "count", "title"); localize(count, "count", "ariaLabel");
   repeatRow.append(count);
   for (const n of [10, 25, 50, 100, 200]) repeatRow.append(button(String(n), () => { count.value = String(n); }));
   repeatSection.append(repeatRow);
-  const content = element("textarea"); content.value = "devam et"; content.setAttribute("aria-label", "Tekrarlanacak mesaj");
+  const content = element("textarea"); content.value = t("samplePrompt"); localize(content, "prompt", "ariaLabel");
   repeatSection.append(content);
-  repeatSection.append(button("Taslağa ekle", stageRepeated, "oqm-primary"));
+  repeatSection.append(langButton("addDraft", stageRepeated, "oqm-primary"));
   const pasteSection = element("div", "oqm-section");
-  pasteSection.append(element("div", "oqm-sub", "Alt alta mesaj yapıştır veya TXT dosyası seç (1 satır = 1 mesaj)"));
-  const pasted = element("textarea"); pasted.placeholder = "devam et\nTestleri çalıştır\nHataları düzelt";
-  pasted.setAttribute("aria-label", "Her satıra bir mesaj");
+  pasteSection.append(localize(element("div", "oqm-sub"), "import"));
+  const pasted = element("textarea");
+  const translatedExamples = () => t("exampleLines").split("; ").join("\n");
+  pasted.placeholder = translatedExamples();
+  localized.push(() => { pasted.placeholder = translatedExamples(); });
+  localize(pasted, "import", "ariaLabel");
   pasteSection.append(pasted);
   const pasteActions = element("div", "oqm-row");
-  pasteActions.append(button("Satırları ekle", () => { void addLines(pasted.value); }));
+  pasteActions.append(langButton("addLines", () => { void addLines(pasted.value); }));
   const fileInput = input("file", "", ""); fileInput.accept = ".txt,text/plain"; fileInput.setAttribute("aria-label", "TXT dosyası seç");
+  localize(fileInput, "file", "ariaLabel");
   fileInput.addEventListener("change", () => { void runFile(fileInput.files?.[0]); fileInput.value = ""; });
   pasteActions.append(fileInput); pasteSection.append(pasteActions);
 
   const listSection = element("div", "oqm-section");
   const tools = element("div", "oqm-row");
-  const searchBox = input("search", "Mesajlarda ara", "oqm-search");
+  const searchBox = input("search", "", "oqm-search"); localize(searchBox, "search", "placeholder");
   searchBox.addEventListener("input", () => { setSearch(searchBox.value); setPage(0); });
   tools.append(searchBox);
-  tools.append(button("A-Z", () => { if (!busy()) { save(current().sort((a,b) => a.localeCompare(b, "tr"))); clearSelection(); } }));
-  tools.append(button("Z-A", () => { if (!busy()) { save(current().sort((a,b) => b.localeCompare(a, "tr"))); clearSelection(); } }));
-  tools.append(button("Ters", () => { if (!busy()) { save(current().reverse()); clearSelection(); } }));
+  tools.append(button("A-Z", () => { if (!busy()) { save(current().sort((a,b) => a.localeCompare(b, language()))); clearSelection(); } }));
+  tools.append(button("Z-A", () => { if (!busy()) { save(current().sort((a,b) => b.localeCompare(a, language()))); clearSelection(); } }));
+  tools.append(langButton("reverse", () => { if (!busy()) { save(current().reverse()); clearSelection(); } }));
   listSection.append(tools);
   const selectTools = element("div", "oqm-row");
   const selectCount = element("span", "oqm-sub oqm-flex");
   selectTools.append(selectCount);
-  selectTools.append(button("Eşleşenleri seç", () => {
+  selectTools.append(langButton("selectMatches", () => {
     const indices = current().map((text,i) => ({text,i})).filter(({text}) => text.toLocaleLowerCase("tr").includes(search().toLocaleLowerCase("tr"))).map(({i}) => i);
     setSelected(indices);
   }));
-  selectTools.append(button("Seçimi kaldır", () => setSelected([])));
-  selectTools.append(button("Seçilileri sil", deleteSelected, "oqm-danger"));
+  selectTools.append(langButton("selectPage", () => {
+    if (busy()) return;
+    const query = search().toLocaleLowerCase("tr");
+    const found = current().map((text, index) => ({ text, index })).filter(({text}) => text.toLocaleLowerCase("tr").includes(query));
+    const lastPage = Math.max(0, Math.ceil(found.length / PER_PAGE) - 1);
+    const offset = Math.max(0, Math.min(page(), lastPage)) * PER_PAGE;
+    const visible = found.slice(offset, offset + PER_PAGE).map(({ index }) => index);
+    setSelected((was) => [...new Set([...was, ...visible])]);
+  }));
+  selectTools.append(langButton("selectAll", () => { if (!busy()) setSelected(current().map((_, i) => i)); }));
+  selectTools.append(langButton("clearSelection", () => setSelected([])));
+  selectTools.append(langButton("deleteSelected", deleteSelected, "oqm-danger"));
   listSection.append(selectTools);
-  const draftList = element("div", "oqm-list"); listSection.append(draftList);
+  const bulk = element("div", "oqm-row oqm-bulk-actions");
+  const bulkButtons = [
+    langButton("moveUp", () => selectedOrder("up")),
+    langButton("moveDown", () => selectedOrder("down")),
+    langButton("moveStart", () => selectedOrder("start")),
+    langButton("moveEnd", () => selectedOrder("end")),
+  ];
+  bulk.append(...bulkButtons);
+  listSection.append(bulk);
+  listSection.append(localize(element("div", "oqm-sub"), "dragHelp"));
+  const draftList = element("div", "oqm-list"); draftList.setAttribute("role", "list"); listSection.append(draftList);
   const paging = element("div", "oqm-row");
-  paging.append(button("Önceki", () => setPage(Math.max(0, page() - 1))));
+  paging.append(langButton("previous", () => setPage(Math.max(0, page() - 1))));
   const pageLabel = element("span", "oqm-sub oqm-flex"); paging.append(pageLabel);
-  paging.append(button("Sonraki", () => setPage(page() + 1))); listSection.append(paging);
+  paging.append(langButton("next", () => setPage(page() + 1))); listSection.append(paging);
   const bottom = element("div", "oqm-row");
-  bottom.append(button("Bütün taslakları temizle", clearAll, "oqm-danger"));
-  bottom.append(button("Tümünü kuyruğa aktar", publish, "oqm-primary")); listSection.append(bottom);
+  bottom.append(langButton("clearAll", clearAll, "oqm-danger"));
+  bottom.append(langButton("sendAll", publish, "oqm-primary")); listSection.append(bottom);
 
   const nativeSection = element("div", "oqm-section");
-  nativeSection.append(element("div", "oqm-sub", "OpenCode'un gerçek bekleyen kuyruğu (çalışan görev ayrı)."));
+  nativeSection.append(localize(element("div", "oqm-sub"), "nativeHelp"));
   const nativeActions = element("div", "oqm-row");
-  nativeActions.append(button("Yenile", () => refreshInbox()));
-  nativeActions.append(button("Seçili mesajları iptal et", () => cancelNative(false), "oqm-danger"));
-  nativeActions.append(button("Tüm bekleyenleri iptal et", () => cancelNative(true), "oqm-danger"));
+  nativeActions.append(langButton("refresh", () => refreshInbox()));
+  nativeActions.append(langButton("cancelSelected", () => cancelNative(false), "oqm-danger"));
+  nativeActions.append(langButton("cancelAll", () => cancelNative(true), "oqm-danger"));
   nativeSection.append(nativeActions);
   const nativeList = element("div", "oqm-list"); nativeSection.append(nativeList);
 
@@ -413,31 +2161,56 @@ function QueueView(ctx, props) {
     const visible = all.slice(pageIndex * PER_PAGE, (pageIndex + 1) * PER_PAGE);
     const chosen = new Set(selected());
     const isBusy = busy();
-    countLabel.textContent = `${rows.length} taslak / ${native().length} bekleyen`;
-    selectCount.textContent = `${chosen.size} seçili / ${all.length} eşleşen`;
-    pageLabel.textContent = `${pageIndex + 1}/${pages} sayfa`;
+    countLabel.textContent = `${rows.length} ${t("draftWord")} / ${native().length} ${t("pendingWord")}`;
+    selectCount.textContent = `${chosen.size} ${t("selectedWord")} / ${all.length} ${t("matchedWord")}`;
+    for (const action of bulkButtons) action.disabled = isBusy || chosen.size === 0;
+    pageLabel.textContent = `${pageIndex + 1}/${pages} ${t("pageWord")}`;
     wipe(draftList);
-    if (!draftStore().ready()) draftList.append(element("div", "oqm-item oqm-muted", "Taslaklar yükleniyor…"));
-    else if (!visible.length) draftList.append(element("div", "oqm-item oqm-muted", "Mesaj bulunamadı."));
+    if (!draftStore().ready()) draftList.append(element("div", "oqm-item oqm-muted", t("loadingDraft")));
+    else if (!visible.length) draftList.append(element("div", "oqm-item oqm-muted", t("emptyDraft")));
     for (const row of visible) {
       const item = element("div", "oqm-item");
+      item.setAttribute("role", "listitem");
+      item.setAttribute("aria-selected", String(chosen.has(row.index)));
+      item.addEventListener("dragover", (event) => previewDrop(event, item));
+      item.addEventListener("drop", (event) => dropOn(event, row.index, item));
+      item.addEventListener("dragleave", () => { if (highlightedDrop === item) clearDropMarker(); });
       const check = input("checkbox", "", ""); check.checked = chosen.has(row.index); check.disabled = isBusy;
-      check.setAttribute("aria-label", `#${row.index + 1} seç`);
+      check.setAttribute("aria-label", `#${row.index + 1} ${t("selectedWord")}`);
       check.addEventListener("change", () => setSelected((was) => check.checked ? [...new Set([...was,row.index])] : was.filter((i) => i !== row.index)));
-      item.append(check, element("span", "oqm-index", String(row.index + 1).padStart(3,"0")));
+      const handle = button("⠿", () => {}, "oqm-drag-handle");
+      handle.title = t("dragHelp");
+      handle.setAttribute("aria-label", `#${row.index + 1} ${t("drag")}: Alt+↑/↓/Home/End`);
+      handle.draggable = !isBusy;
+      handle.disabled = isBusy;
+      handle.addEventListener("dragstart", (event) => prepareDrag(event, row.index));
+      handle.addEventListener("dragend", finishDrag);
+      handle.addEventListener("keydown", (event) => {
+        if (busy() || !event.altKey) return;
+        const mode = event.key === "ArrowUp" ? "up" : event.key === "ArrowDown" ? "down"
+          : event.key === "Home" ? "start" : event.key === "End" ? "end" : null;
+        if (!mode) return;
+        event.preventDefault();
+        const selection = selected().includes(row.index) ? selected() : [row.index];
+        const rows = current();
+        commitOrder(mode === "up" || mode === "down"
+          ? shiftSelected(rows, selection, mode)
+          : moveSelectedToEdge(rows, selection, mode));
+      });
+      item.append(check, handle, element("span", "oqm-index", String(row.index + 1).padStart(3,"0")));
       const msg = element("div", "oqm-content", summary(row.text, 600)); item.append(msg);
       const actions = element("div", "oqm-row");
-      const up = button("↑", () => reorder(row.index, row.index - 1)); up.title = "Yukarı taşı"; up.disabled = isBusy || row.index === 0;
-      const down = button("↓", () => reorder(row.index, row.index + 1)); down.title = "Aşağı taşı"; down.disabled = isBusy || row.index === rows.length - 1;
-      const editBtn = button("Düzenle", () => edit(row.index)); editBtn.disabled = isBusy;
+      const up = button("↑", () => reorder(row.index, row.index - 1)); up.title = t("singleUp"); up.disabled = isBusy || row.index === 0;
+      const down = button("↓", () => reorder(row.index, row.index + 1)); down.title = t("singleDown"); down.disabled = isBusy || row.index === rows.length - 1;
+      const editBtn = button(t("edit"), () => edit(row.index)); editBtn.disabled = isBusy;
       const duplicate = button("+", () => {
         if (busy()) return;
         const now = current();
         now.splice(row.index + 1, 0, row.text);
         try { save(now); clearSelection(); } catch(err) { error(err); }
-      }); duplicate.title = "Kopyala"; duplicate.disabled = isBusy;
-      const top = button("⇡", () => reorder(row.index, 0)); top.title = "En başa taşı"; top.disabled = isBusy || row.index === 0;
-      const end = button("⇣", () => reorder(row.index, rows.length - 1)); end.title = "En sona taşı"; end.disabled = isBusy || row.index === rows.length - 1;
+      }); duplicate.title = t("duplicate"); duplicate.disabled = isBusy;
+      const top = button("⇡", () => reorder(row.index, 0)); top.title = t("singleTop"); top.disabled = isBusy || row.index === 0;
+      const end = button("⇣", () => reorder(row.index, rows.length - 1)); end.title = t("singleEnd"); end.disabled = isBusy || row.index === rows.length - 1;
       actions.append(up, down, top, end, editBtn, duplicate); item.append(actions); draftList.append(item);
     }
   });
@@ -445,13 +2218,13 @@ function QueueView(ctx, props) {
     const rows = native(); const chosen = new Set(pendingSelected());
     const isBusy = busy();
     wipe(nativeList);
-    if (loading() && !rows.length) nativeList.append(element("div", "oqm-item oqm-muted", "Kuyruk yükleniyor…"));
-    else if (!rows.length) nativeList.append(element("div", "oqm-item oqm-muted", "Bekleyen mesaj yok."));
+    if (loading() && !rows.length) nativeList.append(element("div", "oqm-item oqm-muted", t("loadingNative")));
+    else if (!rows.length) nativeList.append(element("div", "oqm-item oqm-muted", t("emptyNative")));
     rows.forEach((row, i) => {
       const item = element("div", "oqm-item");
       if (isCancelableUserPrompt(row)) {
         const check = input("checkbox", "", ""); check.checked = chosen.has(row.id); check.disabled = isBusy;
-        check.setAttribute("aria-label", `Gerçek kuyruk #${i + 1} seç`);
+        check.setAttribute("aria-label", `${t("native")} #${i + 1} ${t("selectedWord")}`);
         check.addEventListener("change", () => setPendingSelected((was) => check.checked ? [...new Set([...was, row.id])] : was.filter((id) => id !== row.id)));
         item.append(check);
       }
@@ -461,6 +2234,15 @@ function QueueView(ctx, props) {
     });
   });
   createEffect(() => { statusLabel.textContent = status(); });
+  // Follow OpenCode's locale in Auto mode; a user choice overrides it and is persisted.
+  createEffect(() => {
+    const code = language();
+    root.setAttribute("lang", code);
+    root.setAttribute("dir", isRtl(code) ? "rtl" : "ltr");
+    languageSelect.value = languageChoice();
+    languageSelect.setAttribute("aria-label", t("language"));
+    for (const update of localized) update();
+  });
   createEffect(() => {
     const key = session()?.key;
     if (!key) return;
@@ -468,12 +2250,12 @@ function QueueView(ctx, props) {
     void refreshInbox(session());
   });
   const timer = setInterval(() => { if (!busy() && section() === "native") void refreshInbox(); }, 6000);
-  onCleanup(() => { disposed = true; clearInterval(timer); token++; });
+  onCleanup(() => { disposed = true; clearInterval(timer); token++; finishDrag(); });
   return root;
 }
 
 const definition = Plugin.define({
-  i18n: { tr: { "panel.title": tr.title, "command.open": tr.command }, en: { "panel.title": "Queue Manager", "command.open": "Open Queue Manager" } },
+  i18n: MESSAGES,
   setup(ctx) {
     const tab = { id: "main", get title() { return ctx.t("panel.title"); }, closable: "compact", fallback: true };
     ctx.add(Style, css);
@@ -484,20 +2266,45 @@ const definition = Plugin.define({
       list: (input) => input.open.includes("main") ? [tab] : [],
       render: (props) => QueueView(ctx, props),
     });
+    // Keep the launcher visible even before the first session is selected.
+    // An "enabled: false" command disappears from both palette and / menu.
+    const openManager = () => {
+      const session = ctx.sessions.current();
+      if (!session) {
+        ctx.toast.show({
+          title: ctx.t("panel.title"),
+          description: ctx.t("noSession"),
+          variant: "info",
+        });
+        return;
+      }
+      ctx.layout.open(`${ctx.id}:main`, session);
+    };
     ctx.add(Command, () => ({
       id: "open",
       title: ctx.t("command.open"),
-      keywords: "queue manager devam et 100 200 sıra liste kuyruk",
+      keywords: "queue manager qm devam et 100 200 sıra liste kuyruk",
       group: "Queue Manager",
       section: "session",
       slash: { name: "qm" },
-      enabled: !!ctx.sessions.current(),
-      run: () => {
-        const session = ctx.sessions.current();
-        if (session) ctx.layout.open(`${ctx.id}:main`, session, { tab: "select" });
-      },
+      featured: true,
+      run: openManager,
     }));
+    ctx.add(MenuItem, () => {
+      const session = ctx.sessions.current();
+      return {
+        menu: "session.panel",
+        id: "open",
+        title: ctx.t("panel.title"),
+        icon: "list-ordered",
+        keybind: `${ctx.id}.open`,
+        opened: !!session && ctx.layout.state(`${ctx.id}:main`, session) !== "closed",
+        run: openManager,
+      };
+    });
   },
 });
+return definition;
+})();
 
-module.exports = { default: definition };
+module.exports = { default: __oqmGUI };

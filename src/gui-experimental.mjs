@@ -9,6 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
+import { isCancelableUserPrompt } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -35,12 +36,6 @@ function limitDrafts(next, t) {
 function summary(raw, max = 135) {
   const value = String(raw ?? "").replace(/\s+/g, " ").trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
-}
-// Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
-function isCancelableUserPrompt(item) {
-  if (item?.type !== "user" || item.delivery !== "queue") return false;
-  const metadata = item.payload?.metadata;
-  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }
 
 function asMessage(item) {

@@ -85,5 +85,7 @@ export async function flushDrafts({ getNext, accept, dropAccepted }) {
 export function isCancelableUserPrompt(item) {
   if (item?.type !== "user" || item.delivery !== "queue") return false;
   const metadata = item.payload?.metadata;
+  // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
+  if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
   return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }

@@ -224,3 +224,7 @@ Supported languages: **Turkish, English, German, French, Spanish, Italian, Portu
 Localized: menu labels, list controls, batch/drag-and-drop instructions, confirmations and cost/safety warnings, plus the expandable **feature overview** in the panel. Common uncommon error diagnostics fall back to English for languages other than English/Turkish. The **TUI is not yet fully translated**; this release's 20-language selector applies to the Desktop GUI.
 
 Read the [**20-language feature descriptions and safety notes**](docs/languages/README.md), or the [searchable HTML language page](https://bybrawe.github.io/OpenCode-Queue-Manager/languages.html). Community corrections and improvements are welcome.
+
+### SDK 2.4.4 migration (unreleased)
+
+The native inbox cancellation guard protects both ByBrawe GoalX/Loop metadata and the host's own Goal attachment kickoff (`source: "goal"` plus `goalID`). The GUI shares the same guard with TUI. The checked-in CommonJS bundle is regenerated from the complete multilingual and drag-and-drop source using `node scripts/build-gui-offline.mjs` when registry access is unavailable. This is a narrow source-only packaging utility, not the official SDK build. Before publishing, run the existing `npm run build` (OpenCode's Vite preset) and validate against the real Desktop host. No npm publication is implied.
