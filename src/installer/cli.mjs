@@ -106,25 +106,42 @@ export async function execute(argv, deps = {}) {
   const run = deps.run ?? systemRun;
   const change = deps.change ?? changeConfigFile;
   const read = deps.read ?? readFile;
-  const configPath = options.config || defaultConfigPath(deps.paths);
+  const defaultPath = defaultConfigPath(deps.paths);
+  let configPath = options.config || defaultPath;
   if (command === 'help') return { help: USAGE };
   if (command === 'platforms') return { platforms };
   const version = run('opencode', ['--version']);
   const cliFound = version.code === 0;
   const versionText = (version.stdout || version.stderr || '').trim();
   const cliV2 = cliFound && parseOpenCodeMajor(versionText) >= 2;
+  // The host also supports opencode.json. Do not create an empty jsonc
+  // beside an existing json file, or silently edit one of two configs.
+  const configFiles = [];
+  const configErrors = [];
+  if (command === 'doctor' || (['install','uninstall'].includes(command) && (options.method === 'config' || (options.method === 'auto' && !cliV2)))) {
+    const candidates = options.config ? [configPath] : [defaultPath, defaultPath.replace(/\.jsonc$/, '.json')];
+    for (const file of [...new Set(candidates)]) {
+      try {
+        const raw = await read(file, 'utf8');
+        configFiles.push({path:file,raw});
+      } catch (error) {
+        if (error.code !== 'ENOENT') configErrors.push({path:file,error:error.message});
+      }
+    }
+    if (!options.config && configFiles.length === 1) configPath = configFiles[0].path;
+  }
   if (command === 'doctor') {
     let configConfigured = false;
     let configDisabled = false;
-    let configError;
-    try {
-      const raw = await read(configPath, 'utf8');
-      const entries = parseConfig(raw).plugins || [];
-      configConfigured = entries.some(isEnabledManagedEntry);
-      configDisabled = !configConfigured && entries.some(isManagedEntry);
-    } catch (error) {
-      if (error.code !== 'ENOENT') configError = error.message;
-    }
+    const configDetails = configFiles.map(({path,raw}) => {
+      try {
+        const entries = parseConfig(raw).plugins || [];
+        return {path, enabled:entries.some(isEnabledManagedEntry), disabled:entries.some(isManagedEntry)&&!entries.some(isEnabledManagedEntry)};
+      } catch (error) { return {path,error:error.message}; }
+    });
+    configConfigured = configDetails.some(file=>file.enabled===true);
+    configDisabled = !configConfigured && configDetails.some(file=>file.disabled===true);
+    const configError = [...configErrors,...configDetails.filter(file=>file.error)].map(file=>file.path+": "+file.error).join("; ") || undefined;
     // The OpenCode plugin manager can register packages independently of our
     // fallback config file. Distinguish that registration from file contents.
     let cliConfigured = null;
@@ -141,12 +158,14 @@ export async function execute(argv, deps = {}) {
       cliVersion: cliFound ? versionText : undefined,
       cliV2,
       configPath,
+      configDetails,
+      configAmbiguous: !options.config && configFiles.length > 1,
       configured,
       configConfigured,
       configDisabled,
       cliConfigured,
       configError,
-      nextStep: configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
+      nextStep: !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
     };
   }
   if (command === 'install-opencode' || command === 'uninstall-opencode') {
@@ -170,6 +189,8 @@ export async function execute(argv, deps = {}) {
   const method = options.method === 'auto' ? (cliV2 ? 'cli' : 'config') : options.method;
   if (method === 'cli' && !cliV2) throw new Error('OpenCode v2 CLI not found. Use --method config for Desktop-only or install the v2 CLI.');
   if (method === 'config') {
+    if (configErrors.length) throw new Error('Unable to inspect config: '+configErrors.map(file=>file.path+": "+file.error).join("; "));
+    if (!options.config && configFiles.length > 1) throw new Error('Both opencode.json and opencode.jsonc exist. Specify --config PATH or use the official CLI; no file was changed.');
     return { platform: 'opencode', ...(await change({ action: command, configPath, dryRun: options.dryRun })) };
   }
   const subcommand = command === 'install' ? 'add' : command === 'uninstall' ? 'remove' : 'update';

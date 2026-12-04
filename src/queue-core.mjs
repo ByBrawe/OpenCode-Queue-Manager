@@ -136,12 +136,23 @@ export function isCancelableUserPrompt(item) {
   const metadata = item.payload.metadata;
   if (metadata != null && (typeof metadata !== "object" || Array.isArray(metadata))) return false;
   // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
-  if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
+  if (metadata?.source === "goal") return false;
   // Native Automation inputs carry this host-owned marker in SDK 2.4.4.
   if (metadata && Object.hasOwn(metadata, "automation")) return false;
   return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }
 
+
+/** Only cancel an item that still matches the user's confirmed snapshot.
+ * A reused ID, changed attachments/text or a newly protected item is not
+ * authorization to cancel. Conservative on serialization/shape changes.
+ */
+export function sameCancelablePrompt(expected, live) {
+  if (!isCancelableUserPrompt(expected) || !isCancelableUserPrompt(live) ||
+      expected.id !== live.id || expected.sessionID !== live.sessionID) return false;
+  try { return JSON.stringify(expected.payload) === JSON.stringify(live.payload); }
+  catch { return false; }
+}
 
 /** A first-admission receipt. OpenCode 2.4.4 reconciles an identical message ID
  * with an existing pending or delivered user message. Never reuse it for

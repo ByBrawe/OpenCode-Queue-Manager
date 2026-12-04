@@ -17,6 +17,7 @@ import {
   matchesQueueAdmission,
   findQueueAdmission,
   isCancelableUserPrompt,
+  sameCancelablePrompt,
   moveAt,
   normalizeCount,
   parseMessageLines,
@@ -69,8 +70,12 @@ export default Plugin.define({
     }
 
     async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+      const id=sessionID();
       const signal=AbortSignal.timeout(timeout);
-      return awaitQueueRequest(signal,()=>request(signal));
+      return awaitQueueRequest(signal,()=>{
+        if(!id||sessionID()!==id)throw new Error("Session changed before native request.");
+        return request(signal);
+      });
     }
 
     async function syncPending(id: string) {
@@ -449,7 +454,7 @@ export default Plugin.define({
             if (sessionID() !== id) return;
             const live = await listNative(id);
             if (sessionID() !== id) return;
-            if (!live.some((row) => row.id === item.id && isCancelableUserPrompt(row))) continue;
+            if (!live.some((row) => sameCancelablePrompt(item,row))) continue;
             await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }));
             await syncPending(id);
           } catch (error) {
@@ -475,10 +480,10 @@ export default Plugin.define({
       try {
         if (sessionID() !== id) return;
         const live = await listNative(id);
-        const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
+        const cancelable = new Map(live.filter(isCancelableUserPrompt).map(item=>[item.id,item]));
         for (const item of pending) {
           if (sessionID() !== id) break;
-          if (!cancelable.has(item.id)) continue;
+          if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
           await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }));
           done += 1;
         }

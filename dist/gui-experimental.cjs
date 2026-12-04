@@ -142,12 +142,23 @@ function isCancelableUserPrompt(item) {
   const metadata = item.payload.metadata;
   if (metadata != null && (typeof metadata !== "object" || Array.isArray(metadata))) return false;
   // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
-  if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
+  if (metadata?.source === "goal") return false;
   // Native Automation inputs carry this host-owned marker in SDK 2.4.4.
   if (metadata && Object.hasOwn(metadata, "automation")) return false;
   return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }
 
+
+/** Only cancel an item that still matches the user's confirmed snapshot.
+ * A reused ID, changed attachments/text or a newly protected item is not
+ * authorization to cancel. Conservative on serialization/shape changes.
+ */
+function sameCancelablePrompt(expected, live) {
+  if (!isCancelableUserPrompt(expected) || !isCancelableUserPrompt(live) ||
+      expected.id !== live.id || expected.sessionID !== live.sessionID) return false;
+  try { return JSON.stringify(expected.payload) === JSON.stringify(live.payload); }
+  catch { return false; }
+}
 
 /** A first-admission receipt. OpenCode 2.4.4 reconciles an identical message ID
  * with an existing pending or delivered user message. Never reuse it for
@@ -213,7 +224,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     throw error;
   }
 }
-return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1789,7 +1800,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2047,9 +2058,14 @@ function QueueView(ctx, props) {
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
-  function nativeRequest(timeout,request){
+  function nativeRequest(timeout,request,ref=scopeRef()){
     const signal=AbortSignal.timeout(timeout);
-    return awaitQueueRequest(signal,()=>request(signal));
+    return awaitQueueRequest(signal,()=>{
+      // awaitQueueRequest enters the callback in a microtask. Recheck the
+      // captured server/session immediately before invoking the native API.
+      if(!ref?.connected||!sameSession(ref))throw new Error(t("error.sessionChanged"));
+      return request(signal);
+    });
   }
   async function refreshInbox(ref = scopeRef(), replace = false) {
     if (!sameSession(ref) || !ref.connected) return;
@@ -2132,7 +2148,8 @@ function QueueView(ctx, props) {
     if (!store.ready()) return;
     const rows = [...(store.value?.items ?? [])];
     if (!rows.length) return;
-    const initialAdmissionID=store.value?.admission?.id;
+    const initialAdmission=store.value?.admission ? {...store.value.admission} : undefined;
+    const initialAdmissionID=initialAdmission?.id;
     const selectedLimit=sendLimit.value;
     const limit=selectedLimit==="all"?rows.length:Math.min(rows.length,Number(selectedLimit));
     if(!Number.isSafeInteger(limit)||limit<1)return;
@@ -2156,7 +2173,8 @@ function QueueView(ctx, props) {
         let receipt, retrying=false;
         mutateDrafts(ref, store, currentRows, draft => {
           // Reject another sender's receipt created after this batch was confirmed.
-          if(draft.admission?.id!==(sent===0?initialAdmissionID:undefined))throw new Error(t("error.draftsChanged"));
+          if(draft.admission?.id!==(sent===0?initialAdmissionID:undefined) ||
+            (sent===0&&initialAdmission&&(draft.admission?.sessionID!==initialAdmission.sessionID||draft.admission?.text!==initialAdmission.text)))throw new Error(t("error.draftsChanged"));
           retrying=!!draft.admission;
           receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
           draft.admission = receipt;
@@ -2178,7 +2196,7 @@ function QueueView(ctx, props) {
             if(stopSending())break;
           }
         }
-        if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+        if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||store.value.admission.sessionID!==receipt.sessionID||store.value.admission.text!==receipt.text||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
           if(stopSending())break;
           const accepted=await nativeRequest(20000,signal=>ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal}));
@@ -2187,7 +2205,7 @@ function QueueView(ctx, props) {
         sent += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         mutateDrafts(ref,store,currentRows,draft=>{
-          if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
+          if(draft.admission?.id!==receipt.id||draft.admission.sessionID!==receipt.sessionID||draft.admission.text!==receipt.text) throw new Error(t("error.draftsChanged"));
           draft.items=currentRows.slice(1); delete draft.admission;
         });
         setPublishProgress({sent,total:limit});
@@ -2345,9 +2363,9 @@ function QueueView(ctx, props) {
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
       const live = assertNativeInbox(await nativeRequest(10000,signal=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal })),ref.id);
-      const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
+      const cancelable = new Map(live.filter(isCancelableUserPrompt).map(item=>[item.id,item]));
       for (const item of items) {
-        if (!cancelable.has(item.id)) continue;
+        if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
         if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
         await nativeRequest(20000,signal=>ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal }));
         removed++;
