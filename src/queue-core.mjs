@@ -177,6 +177,11 @@ export function matchesQueueAdmission(response, reservation) {
  * another admission in that case.
  */
 export async function findQueueAdmission(client, reservation, options = {}) {
+  if (!reservation || typeof reservation.sessionID !== "string" || !reservation.sessionID ||
+      typeof reservation.text !== "string" || !reservation.text.trim() ||
+      typeof reservation.id !== "string" || !/^msg_[0-9a-f]{44,48}$/.test(reservation.id)) {
+    throw new Error("Invalid saved queue admission receipt; no native lookup was performed.");
+  }
   const input={sessionID:reservation.sessionID};
   const pending=await client.session.inbox.list(input,options);
   const items=pending?.data??pending;
@@ -189,7 +194,8 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
     const message=response?.data??response;
-    if (message?.id!==reservation.id || message.type!=="user" || message.text!==reservation.text ||
+    if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
+        message.type!=="user" || message.text!==reservation.text ||
         message.metadata?.opencode_queue_manager_admission!==reservation.id) {
       throw new Error("Reserved ID belongs to an unexpected delivered message.");
     }

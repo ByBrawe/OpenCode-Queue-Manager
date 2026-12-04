@@ -183,6 +183,11 @@ function matchesQueueAdmission(response, reservation) {
  * another admission in that case.
  */
 async function findQueueAdmission(client, reservation, options = {}) {
+  if (!reservation || typeof reservation.sessionID !== "string" || !reservation.sessionID ||
+      typeof reservation.text !== "string" || !reservation.text.trim() ||
+      typeof reservation.id !== "string" || !/^msg_[0-9a-f]{44,48}$/.test(reservation.id)) {
+    throw new Error("Invalid saved queue admission receipt; no native lookup was performed.");
+  }
   const input={sessionID:reservation.sessionID};
   const pending=await client.session.inbox.list(input,options);
   const items=pending?.data??pending;
@@ -195,7 +200,8 @@ async function findQueueAdmission(client, reservation, options = {}) {
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
     const message=response?.data??response;
-    if (message?.id!==reservation.id || message.type!=="user" || message.text!==reservation.text ||
+    if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
+        message.type!=="user" || message.text!==reservation.text ||
         message.metadata?.opencode_queue_manager_admission!==reservation.id) {
       throw new Error("Reserved ID belongs to an unexpected delivered message.");
     }
@@ -1669,6 +1675,12 @@ const fallback = {
     "error.sessionShort": "Session changed.",
     "error.admissionPending": "An unresolved admission exists. Review the native inbox/history and retry using its saved ID, or discard the local first draft.",
     "retryAdmission": "Unresolved admission: retry uses the saved message ID. Review native inbox/history first.",
+    "verifyAdmission": "Verify saved admission",
+    "admissionQueued": "The exact saved message is pending in the native queue.",
+    "admissionDelivered": "The exact saved message was delivered.",
+    "admissionMissing": "The saved message was not found. The receipt and every draft were kept; no message was sent.",
+    "admissionCheckpoint": "Remove only the confirmed first local draft and its receipt? Native messages will not be changed.",
+    "admissionReconciled": "Confirmed local draft reconciled; no native message sent or cancelled.",
     "resolveAdmission": "Discard uncertain first draft",
     "resolveAdmissionHelp": "After reviewing native inbox/history, discard only the first local draft. This neither sends nor cancels a native message.",
     "resolvedAdmission": "Local draft discarded; native messages unchanged.",
@@ -1698,7 +1710,7 @@ const fallback = {
     "error.countEmpty": "Tekrar sayısı boş olamaz.",
     "error.countRange": "Tekrar sayısı 1-{max} olmalı.",
     "error.linesEmpty": "Liste boş. Her satıra bir mesaj yaz.",
-    "error.importSize": "İçe aktarma 4 MiB boyut sınırını aşıyor."
+    "error.importSize": "İçe aktarma 4 MiB boyut sınırını aşıyor.",
     "error.linesMax": "Bir seferde en fazla {max} satır.",
     "error.draftsMax": "Bir oturumda en fazla {max} taslak tutulabilir.",
     "error.messageEmpty": "Mesaj boş olamaz.",
@@ -1710,6 +1722,12 @@ const fallback = {
     "error.sessionShort": "Oturum değişti.",
     "error.admissionPending": "Belirsiz gönderim var. Native kuyruk ve geçmişi kontrol et; aynı kayıtlı kimlikle tekrar dene veya ilk yerel taslağı sil.",
     "retryAdmission": "Belirsiz gönderim: tekrar denemede aynı mesaj kimliği kullanılır. Önce kuyruk ve geçmişi kontrol et.",
+    "verifyAdmission": "Kayıtlı gönderimi doğrula",
+    "admissionQueued": "Aynı kayıtlı mesaj native kuyrukta bekliyor.",
+    "admissionDelivered": "Aynı kayıtlı mesaj teslim edilmiş.",
+    "admissionMissing": "Kayıtlı mesaj bulunamadı. Kayıt ve tüm taslaklar korundu; mesaj gönderilmedi.",
+    "admissionCheckpoint": "Yalnızca doğrulanan ilk yerel taslak ve kaydı temizlensin mi? Native mesajlar değişmeyecek.",
+    "admissionReconciled": "Doğrulanan yerel taslak temizlendi; native mesaj gönderilmedi veya iptal edilmedi.",
     "resolveAdmission": "Belirsiz ilk taslağı sil",
     "resolveAdmissionHelp": "Kuyruk ve geçmişi kontrol ettikten sonra yalnızca ilk yerel taslağı sil. Native mesaj gönderilmez veya iptal edilmez.",
     "resolvedAdmission": "Yerel taslak silindi; native mesajlar değişmedi.",
@@ -1983,6 +2001,30 @@ function QueueView(ctx, props) {
       draft.items = bounded;
     });
   };
+  async function verifyUncertain() {
+    if(busy())return;
+    const ref=scopeRef(),store=draftStore(),receipt=admission(),rows=current();
+    if(!receipt||!sameSession(ref)||!ref.connected||!store.ready())return;
+    if(receipt.sessionID!==ref.id){error(new Error(t("error.sessionChanged")));return;}
+    const sameReceipt=value=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
+    setBusy(true);
+    try {
+      const state=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}));
+      if(!sameSession(ref)||!sameReceipt(store.value?.admission)||!sameRows(rows,current()))throw new Error(t("error.draftsChanged"));
+      if(state==="missing"){setStatus(t("admissionMissing"));return;}
+      const detail=t(state==="pending"?"admissionQueued":"admissionDelivered");
+      setStatus(detail+" "+receipt.id);
+      if(rows[0]!==receipt.text){setStatus(detail+" "+t("resolveMismatchedAdmission"));return;}
+      const ok=await ctx.dialogs.confirm({title:t("verifyAdmission"),description:detail+"\n"+receipt.id+"\n"+t("admissionCheckpoint"),confirm:t("save")});
+      if(!ok||!sameSession(ref))return;
+      mutateDrafts(ref,store,rows,draft=>{
+        if(!sameReceipt(draft.admission))throw new Error(t("error.draftsChanged"));
+        draft.items=rows.slice(1);delete draft.admission;
+      });
+      clearSelection();notice(t("admissionReconciled"));
+    }catch(err){if(sameSession(ref))error(err);}
+    finally{setBusy(false);if(!disposed)void refreshInbox(undefined,true);}
+  }
   async function discardUncertain() {
     if(busy()) return;
     const ref=scopeRef(), store=draftStore(), receipt=admission(), rows=current();
@@ -2427,8 +2469,9 @@ function QueueView(ctx, props) {
   const [batchChoice,setBatchChoice]=createSignal("all");
   sendLimit.value="all";sendLimit.addEventListener("change",()=>setBatchChoice(sendLimit.value));
   bottom.append(limitLabel,sendLimit);
+  const verifyButton=langButton("verifyAdmission",verifyUncertain);
   const resolveButton=langButton("resolveAdmission",discardUncertain,"oqm-danger");
-  bottom.append(sendButton,resolveButton); listSection.append(bottom);
+  bottom.append(sendButton,verifyButton,resolveButton); listSection.append(bottom);
   const admissionBanner=element("p","oqm-sub"); listSection.append(admissionBanner);
 
   const nativeSection = element("div", "oqm-section");
@@ -2501,6 +2544,8 @@ function QueueView(ctx, props) {
     const chosen = new Set(selected());
     const pendingReceipt=admission();
     const isBusy = busy() || !!pendingReceipt;
+    verifyButton.hidden=!pendingReceipt;
+    verifyButton.disabled=busy()||!draftStore().ready()||!scopeRef()?.connected;
     resolveButton.hidden=!pendingReceipt;
     resolveButton.disabled=busy();
     sendButton.disabled=busy() || !draftStore().ready() || !rows.length || !scopeRef()?.connected;

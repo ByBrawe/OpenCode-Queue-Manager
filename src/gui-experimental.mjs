@@ -221,6 +221,30 @@ function QueueView(ctx, props) {
       draft.items = bounded;
     });
   };
+  async function verifyUncertain() {
+    if(busy())return;
+    const ref=scopeRef(),store=draftStore(),receipt=admission(),rows=current();
+    if(!receipt||!sameSession(ref)||!ref.connected||!store.ready())return;
+    if(receipt.sessionID!==ref.id){error(new Error(t("error.sessionChanged")));return;}
+    const sameReceipt=value=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
+    setBusy(true);
+    try {
+      const state=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}));
+      if(!sameSession(ref)||!sameReceipt(store.value?.admission)||!sameRows(rows,current()))throw new Error(t("error.draftsChanged"));
+      if(state==="missing"){setStatus(t("admissionMissing"));return;}
+      const detail=t(state==="pending"?"admissionQueued":"admissionDelivered");
+      setStatus(detail+" "+receipt.id);
+      if(rows[0]!==receipt.text){setStatus(detail+" "+t("resolveMismatchedAdmission"));return;}
+      const ok=await ctx.dialogs.confirm({title:t("verifyAdmission"),description:detail+"\n"+receipt.id+"\n"+t("admissionCheckpoint"),confirm:t("save")});
+      if(!ok||!sameSession(ref))return;
+      mutateDrafts(ref,store,rows,draft=>{
+        if(!sameReceipt(draft.admission))throw new Error(t("error.draftsChanged"));
+        draft.items=rows.slice(1);delete draft.admission;
+      });
+      clearSelection();notice(t("admissionReconciled"));
+    }catch(err){if(sameSession(ref))error(err);}
+    finally{setBusy(false);if(!disposed)void refreshInbox(undefined,true);}
+  }
   async function discardUncertain() {
     if(busy()) return;
     const ref=scopeRef(), store=draftStore(), receipt=admission(), rows=current();
@@ -665,8 +689,9 @@ function QueueView(ctx, props) {
   const [batchChoice,setBatchChoice]=createSignal("all");
   sendLimit.value="all";sendLimit.addEventListener("change",()=>setBatchChoice(sendLimit.value));
   bottom.append(limitLabel,sendLimit);
+  const verifyButton=langButton("verifyAdmission",verifyUncertain);
   const resolveButton=langButton("resolveAdmission",discardUncertain,"oqm-danger");
-  bottom.append(sendButton,resolveButton); listSection.append(bottom);
+  bottom.append(sendButton,verifyButton,resolveButton); listSection.append(bottom);
   const admissionBanner=element("p","oqm-sub"); listSection.append(admissionBanner);
 
   const nativeSection = element("div", "oqm-section");
@@ -739,6 +764,8 @@ function QueueView(ctx, props) {
     const chosen = new Set(selected());
     const pendingReceipt=admission();
     const isBusy = busy() || !!pendingReceipt;
+    verifyButton.hidden=!pendingReceipt;
+    verifyButton.disabled=busy()||!draftStore().ready()||!scopeRef()?.connected;
     resolveButton.hidden=!pendingReceipt;
     resolveButton.disabled=busy();
     sendButton.disabled=busy() || !draftStore().ready() || !rows.length || !scopeRef()?.connected;

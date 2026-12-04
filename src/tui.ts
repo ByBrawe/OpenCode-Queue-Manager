@@ -363,6 +363,28 @@ export default Plugin.define({
       message("Published",`${accepted} messages admitted or reconciled; remaining drafts: ${entries(id).length}.`);
     }
 
+    async function verifyAdmission(id: string) {
+      const receipt=drafts.admissions?.[id];
+      if(!receipt||sessionID()!==id)return;
+      if(receipt.sessionID!==id)throw new Error("Receipt belongs to a different session.");
+      const rows=entries(id);
+      const same=(value:Admission|undefined)=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
+      const state=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}));
+      if(sessionID()!==id||!same(drafts.admissions?.[id]))throw new Error("Session or receipt changed.");
+      if(state==="missing")return ctx.ui.dialog.alert({title:"Admission not found",message:"The receipt and every draft were kept. No native message was sent."});
+      const detail=state==="pending"?"Exact message is still pending in the native queue.":"Exact message was delivered.";
+      if(rows[0]!==receipt.text)return ctx.ui.dialog.alert({title:"Admission verified",message:detail+"\nThe receipt does not match the first draft. All local drafts were kept."});
+      const ok=await ctx.ui.dialog.confirm({title:"Reconcile confirmed admission?",message:detail+"\n"+receipt.id+"\nRemove only the confirmed first local draft and its receipt? No native message will be sent or cancelled.",label:{confirm:"Reconcile local draft",cancel:"Keep receipt"}});
+      if(!ok||sessionID()!==id)return;
+      await updateDrafts(state=>{
+        const current=state.sessions[id]??[];
+        if(sessionID()!==id||!same(state.admissions?.[id])||current.length!==rows.length||current.some((v,i)=>v!==rows[i]))throw new Error("Session, receipt or drafts changed.");
+        state.sessions[id]=current.slice(1);delete state.admissions![id];
+      });
+      await syncPending(id);
+      message("Admission reconciled","Confirmed local draft removed. No native message was sent or cancelled.");
+    }
+
     async function resolveAdmission(id: string) {
       const receipt=drafts.admissions?.[id];
       if(!receipt) return;
@@ -492,7 +514,7 @@ export default Plugin.define({
             { title: `Manage draft list (${draftCount}) - edit, reorder, delete`, value: "drafts" },
             { title: "Reverse / sort draft list", value: "sort" },
             { title: `Publish drafts to OpenCode native queue (${draftCount})${drafts.admissions?.[id] ? " / retry reserved ID" : ""}`, value: "publish" },
-            ...(drafts.admissions?.[id] ? [{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
+            ...(drafts.admissions?.[id] ? [{title:"Verify saved admission (no resend)",value:"verify-admission"},{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
             { title: `View / cancel native pending messages (${pendingCount})`, value: "native" },
             { title: "Clear draft list", value: "clear-drafts" },
             { title: "Clear native queued user prompts", value: "clear-native" },
@@ -506,6 +528,7 @@ export default Plugin.define({
           if (item === "drafts") await manageDrafts(id);
           if (item === "sort") await draftSort(id);
           if (item === "publish") await publishDrafts(id);
+          if (item === "verify-admission") await verifyAdmission(id);
           if (item === "resolve-admission") await resolveAdmission(id);
           if (item === "native") await nativeInbox(id);
           if (item === "clear-drafts") await clearDrafts(id);
