@@ -97,7 +97,10 @@ export function isCancelableUserPrompt(item) {
  */
 export function newQueueMessageID() {
   const time=(BigInt(Date.now())*0x1000n).toString(16).slice(-12).padStart(12,"0");
-  return "msg_"+time+globalThis.crypto.randomUUID().replaceAll("-","");
+  // getRandomValues is also available on browser contexts where randomUUID
+  // is unavailable (e.g. a remote, non-secure HTTP GUI).
+  const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return "msg_"+time+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
 }
 export function reserveQueueMessage(existing, sessionID, text) {
   if (existing !== undefined && existing !== null) {
@@ -113,4 +116,35 @@ export function matchesQueueAdmission(response, reservation) {
   const item=response?.data??response;
   return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
     item.payload?.metadata?.opencode_queue_manager_admission===reservation.id;
+}
+
+/** Resolve an uncertain previous send without initiating new model work. The
+ * 2.4.4 client exposes pending items and the delivered message by exact ID.
+ * Absence can also mean cancellation/deletion: only the user may authorize
+ * another admission in that case.
+ */
+export async function findQueueAdmission(client, reservation, options = {}) {
+  const input={sessionID:reservation.sessionID};
+  const pending=await client.session.inbox.list(input,options);
+  const items=pending?.data??pending;
+  if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
+  const queued=items.find(item=>item?.id===reservation.id);
+  if (queued) {
+    if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
+    return "pending";
+  }
+  try {
+    const response=await client.session.message.get({...input,messageID:reservation.id},options);
+    const message=response?.data??response;
+    if (message?.id!==reservation.id || message.type!=="user" ||
+        message.metadata?.opencode_queue_manager_admission!==reservation.id) {
+      throw new Error("Reserved ID belongs to an unexpected delivered message.");
+    }
+    return "delivered";
+  } catch (error) {
+    const data=error?.data??error;
+    if (data?._tag==="MessageNotFoundError" && data.sessionID===reservation.sessionID &&
+        data.messageID===reservation.id) return "missing";
+    throw error;
+  }
 }

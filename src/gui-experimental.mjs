@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission } from "./queue-core.mjs";
+import { isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -203,16 +203,18 @@ function QueueView(ctx, props) {
   async function discardUncertain() {
     if(busy()) return;
     const ref=scopeRef(), store=draftStore(), receipt=admission(), rows=current();
-    if(!receipt || !sameSession(ref) || !store.ready() || rows[0]!==receipt.text) return;
+    if(!receipt || !sameSession(ref) || !store.ready()) return;
+    const matched=receipt.sessionID===ref.id && rows[0]===receipt.text;
     setBusy(true);
     try {
-      const ok=await ctx.dialogs.confirm({title:t("resolveAdmission"),description:receipt.id+"\n"+t("resolveAdmissionHelp"),confirm:t("resolveAdmission"),danger:true});
+      const ok=await ctx.dialogs.confirm({title:t("resolveAdmission"),description:receipt.id+"\n"+t(matched?"resolveAdmissionHelp":"resolveMismatchedAdmission"),confirm:t("resolveAdmission"),danger:true});
       if(!ok || !sameSession(ref)) return;
       mutateDrafts(ref,store,rows,draft=>{
         if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
-        draft.items=rows.slice(1);delete draft.admission;
+        if(matched) draft.items=rows.slice(1);
+        delete draft.admission;
       });
-      clearSelection();notice(t("resolvedAdmission"));
+      clearSelection();notice(t(matched?"resolvedAdmission":"resolvedMismatchedAdmission"));
     }catch(err){if(!disposed)error(err);}
     finally{setBusy(false);}
   }
@@ -299,8 +301,9 @@ function QueueView(ctx, props) {
         const currentRows = [...(store.value?.items ?? [])];
         if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
 
-        let receipt;
+        let receipt, retrying=false;
         mutateDrafts(ref, store, currentRows, draft => {
+          retrying=!!draft.admission;
           receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
           draft.admission = receipt;
         });
@@ -308,8 +311,23 @@ function QueueView(ctx, props) {
         // them asynchronously. This reduces duplicate retries; it cannot
         // promise crash-proof exactly-once delivery.
         if (!sameSession(ref) || store.value?.admission?.id !== receipt.id) throw new Error(t("error.admissionPending"));
-        const accepted = await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}});
-        if (!matchesQueueAdmission(accepted,receipt)) throw new Error(t("error.admissionPending"));
+
+        let found=false;
+        if(retrying){
+          const signal=AbortSignal.timeout(10000);
+          const result=await findQueueAdmission(ref.client,receipt,{signal});
+          if(!sameSession(ref)||store.value?.admission?.id!==receipt.id)throw new Error(t("error.sessionChanged"));
+          found=result!=="missing";
+          if(!found){
+            const retry=await ctx.dialogs.confirm({title:t("retryMissingTitle"),description:receipt.id+"\n"+t("retryMissingHelp"),confirm:t("sendAll"),danger:true});
+            if(!retry)return;
+          }
+        }
+        if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+        if(!found){
+          const accepted=await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}});
+          if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
+        }
         sent += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         mutateDrafts(ref,store,currentRows,draft=>{

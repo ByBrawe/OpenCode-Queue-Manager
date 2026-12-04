@@ -50,6 +50,10 @@ const fallback = {
     "resolveAdmission": "Discard uncertain first draft",
     "resolveAdmissionHelp": "After reviewing native inbox/history, discard only the first local draft. This neither sends nor cancels a native message.",
     "resolvedAdmission": "Local draft discarded; native messages unchanged.",
+    "resolveMismatchedAdmission": "The receipt does not match the first draft. Clear only the receipt after reviewing native history; all drafts are kept.",
+    "resolvedMismatchedAdmission": "Uncertain receipt cleared; drafts unchanged.",
+    "retryMissingTitle": "Reserved message not found",
+    "retryMissingHelp": "The prior message may have been cancelled/deleted or never admitted. Retry only if you intend to send it again; model costs may apply.",
   },
   tr: {
     "title": "Queue Manager",
@@ -72,6 +76,10 @@ const fallback = {
     "resolveAdmission": "Belirsiz ilk taslağı sil",
     "resolveAdmissionHelp": "Kuyruk ve geçmişi kontrol ettikten sonra yalnızca ilk yerel taslağı sil. Native mesaj gönderilmez veya iptal edilmez.",
     "resolvedAdmission": "Yerel taslak silindi; native mesajlar değişmedi.",
+    "resolveMismatchedAdmission": "Kayıt ilk taslakla eşleşmiyor. Native geçmişi inceleyip yalnızca belirsiz kaydı temizle; tüm taslaklar korunur.",
+    "resolvedMismatchedAdmission": "Belirsiz kayıt temizlendi; taslaklar değişmedi.",
+    "retryMissingTitle": "Kayıtlı mesaj bulunamadı",
+    "retryMissingHelp": "Önceki mesaj iptal edilmiş, silinmiş veya hiç kabul edilmemiş olabilir. Yalnızca gerçekten yeniden göndermek istiyorsan onayla; model ücreti oluşabilir.",
   },
 };
 const catalog = {};

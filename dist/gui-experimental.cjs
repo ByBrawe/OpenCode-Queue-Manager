@@ -103,7 +103,10 @@ function isCancelableUserPrompt(item) {
  */
 function newQueueMessageID() {
   const time=(BigInt(Date.now())*0x1000n).toString(16).slice(-12).padStart(12,"0");
-  return "msg_"+time+globalThis.crypto.randomUUID().replaceAll("-","");
+  // getRandomValues is also available on browser contexts where randomUUID
+  // is unavailable (e.g. a remote, non-secure HTTP GUI).
+  const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return "msg_"+time+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
 }
 function reserveQueueMessage(existing, sessionID, text) {
   if (existing !== undefined && existing !== null) {
@@ -120,7 +123,38 @@ function matchesQueueAdmission(response, reservation) {
   return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
     item.payload?.metadata?.opencode_queue_manager_admission===reservation.id;
 }
-return { MAX_BATCH, MAX_FILE_LINES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, isCancelableUserPrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission };
+
+/** Resolve an uncertain previous send without initiating new model work. The
+ * 2.4.4 client exposes pending items and the delivered message by exact ID.
+ * Absence can also mean cancellation/deletion: only the user may authorize
+ * another admission in that case.
+ */
+async function findQueueAdmission(client, reservation, options = {}) {
+  const input={sessionID:reservation.sessionID};
+  const pending=await client.session.inbox.list(input,options);
+  const items=pending?.data??pending;
+  if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
+  const queued=items.find(item=>item?.id===reservation.id);
+  if (queued) {
+    if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
+    return "pending";
+  }
+  try {
+    const response=await client.session.message.get({...input,messageID:reservation.id},options);
+    const message=response?.data??response;
+    if (message?.id!==reservation.id || message.type!=="user" ||
+        message.metadata?.opencode_queue_manager_admission!==reservation.id) {
+      throw new Error("Reserved ID belongs to an unexpected delivered message.");
+    }
+    return "delivered";
+  } catch (error) {
+    const data=error?.data??error;
+    if (data?._tag==="MessageNotFoundError" && data.sessionID===reservation.sessionID &&
+        data.messageID===reservation.id) return "missing";
+    throw error;
+  }
+}
+return { MAX_BATCH, MAX_FILE_LINES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, isCancelableUserPrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1570,6 +1604,10 @@ const fallback = {
     "resolveAdmission": "Discard uncertain first draft",
     "resolveAdmissionHelp": "After reviewing native inbox/history, discard only the first local draft. This neither sends nor cancels a native message.",
     "resolvedAdmission": "Local draft discarded; native messages unchanged.",
+    "resolveMismatchedAdmission": "The receipt does not match the first draft. Clear only the receipt after reviewing native history; all drafts are kept.",
+    "resolvedMismatchedAdmission": "Uncertain receipt cleared; drafts unchanged.",
+    "retryMissingTitle": "Reserved message not found",
+    "retryMissingHelp": "The prior message may have been cancelled/deleted or never admitted. Retry only if you intend to send it again; model costs may apply.",
   },
   tr: {
     "title": "Queue Manager",
@@ -1592,6 +1630,10 @@ const fallback = {
     "resolveAdmission": "Belirsiz ilk taslağı sil",
     "resolveAdmissionHelp": "Kuyruk ve geçmişi kontrol ettikten sonra yalnızca ilk yerel taslağı sil. Native mesaj gönderilmez veya iptal edilmez.",
     "resolvedAdmission": "Yerel taslak silindi; native mesajlar değişmedi.",
+    "resolveMismatchedAdmission": "Kayıt ilk taslakla eşleşmiyor. Native geçmişi inceleyip yalnızca belirsiz kaydı temizle; tüm taslaklar korunur.",
+    "resolvedMismatchedAdmission": "Belirsiz kayıt temizlendi; taslaklar değişmedi.",
+    "retryMissingTitle": "Kayıtlı mesaj bulunamadı",
+    "retryMissingHelp": "Önceki mesaj iptal edilmiş, silinmiş veya hiç kabul edilmemiş olabilir. Yalnızca gerçekten yeniden göndermek istiyorsan onayla; model ücreti oluşabilir.",
   },
 };
 const catalog = {};
@@ -1646,7 +1688,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission } = __oqmCore;
+const { isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -1840,16 +1882,18 @@ function QueueView(ctx, props) {
   async function discardUncertain() {
     if(busy()) return;
     const ref=scopeRef(), store=draftStore(), receipt=admission(), rows=current();
-    if(!receipt || !sameSession(ref) || !store.ready() || rows[0]!==receipt.text) return;
+    if(!receipt || !sameSession(ref) || !store.ready()) return;
+    const matched=receipt.sessionID===ref.id && rows[0]===receipt.text;
     setBusy(true);
     try {
-      const ok=await ctx.dialogs.confirm({title:t("resolveAdmission"),description:receipt.id+"\n"+t("resolveAdmissionHelp"),confirm:t("resolveAdmission"),danger:true});
+      const ok=await ctx.dialogs.confirm({title:t("resolveAdmission"),description:receipt.id+"\n"+t(matched?"resolveAdmissionHelp":"resolveMismatchedAdmission"),confirm:t("resolveAdmission"),danger:true});
       if(!ok || !sameSession(ref)) return;
       mutateDrafts(ref,store,rows,draft=>{
         if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
-        draft.items=rows.slice(1);delete draft.admission;
+        if(matched) draft.items=rows.slice(1);
+        delete draft.admission;
       });
-      clearSelection();notice(t("resolvedAdmission"));
+      clearSelection();notice(t(matched?"resolvedAdmission":"resolvedMismatchedAdmission"));
     }catch(err){if(!disposed)error(err);}
     finally{setBusy(false);}
   }
@@ -1936,8 +1980,9 @@ function QueueView(ctx, props) {
         const currentRows = [...(store.value?.items ?? [])];
         if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
 
-        let receipt;
+        let receipt, retrying=false;
         mutateDrafts(ref, store, currentRows, draft => {
+          retrying=!!draft.admission;
           receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
           draft.admission = receipt;
         });
@@ -1945,8 +1990,23 @@ function QueueView(ctx, props) {
         // them asynchronously. This reduces duplicate retries; it cannot
         // promise crash-proof exactly-once delivery.
         if (!sameSession(ref) || store.value?.admission?.id !== receipt.id) throw new Error(t("error.admissionPending"));
-        const accepted = await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}});
-        if (!matchesQueueAdmission(accepted,receipt)) throw new Error(t("error.admissionPending"));
+
+        let found=false;
+        if(retrying){
+          const signal=AbortSignal.timeout(10000);
+          const result=await findQueueAdmission(ref.client,receipt,{signal});
+          if(!sameSession(ref)||store.value?.admission?.id!==receipt.id)throw new Error(t("error.sessionChanged"));
+          found=result!=="missing";
+          if(!found){
+            const retry=await ctx.dialogs.confirm({title:t("retryMissingTitle"),description:receipt.id+"\n"+t("retryMissingHelp"),confirm:t("sendAll"),danger:true});
+            if(!retry)return;
+          }
+        }
+        if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+        if(!found){
+          const accepted=await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}});
+          if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
+        }
         sent += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         mutateDrafts(ref,store,currentRows,draft=>{

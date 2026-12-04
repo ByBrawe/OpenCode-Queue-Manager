@@ -12,6 +12,7 @@ import {
   editAt,
   reserveQueueMessage,
   matchesQueueAdmission,
+  findQueueAdmission,
   isCancelableUserPrompt,
   moveAt,
   normalizeCount,
@@ -219,16 +220,32 @@ export default Plugin.define({
           const same=(list:string[])=>list.length===expected.length&&list.every((value,index)=>value===expected[index]);
           if(!same(rows)) throw new Error("Drafts changed; inspect the queue.");
           let receipt: Admission | undefined;
+          let retrying = false;
           await updateDrafts(state=>{
             if(!same(state.sessions[id]??[])) throw new Error("Drafts changed.");
             const admissions=state.admissions??(state.admissions={});
+            retrying=!!admissions[id];
             receipt=reserveQueueMessage(admissions[id],id,expected[0]);
             admissions[id]=receipt;
           });
           if(!receipt || sessionID()!==id || drafts.admissions?.[id]?.id!==receipt.id) throw new Error("Admission reservation changed.");
           const reserved: Admission=receipt;
-          const item=await ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}});
-          if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
+
+          let found=false;
+          if(retrying){
+            const result=await findQueueAdmission(ctx.client,reserved,{signal:AbortSignal.timeout(10000)});
+            if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id) throw new Error("Session or reservation changed.");
+            found=result!=="missing";
+            if(!found){
+              const retry=await ctx.ui.dialog.confirm({title:"Reserved message is absent",message:reserved.id+"\nThe previous message may have been cancelled/deleted or never admitted. Sending again may start model work. Retry only if intended.",label:{confirm:"Retry",cancel:"Keep reservation"}});
+              if(!retry)return;
+            }
+          }
+          if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id || !same(entries(id))) throw new Error("Drafts or session changed.");
+          if(!found){
+            const item=await ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}});
+            if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
+          }
           accepted++;
           await updateDrafts(state=>{
             if(state.admissions?.[id]?.id!==reserved.id || !same(state.sessions[id]??[])) throw new Error("Drafts changed after admission.");
@@ -249,17 +266,17 @@ export default Plugin.define({
       const receipt=drafts.admissions?.[id];
       if(!receipt) return;
       const rows=entries(id);
-      if(rows[0]!==receipt.text) throw new Error("Reserved admission does not match the first draft.");
+      const matched=receipt.sessionID===id&&rows[0]===receipt.text;
       const ok=await ctx.ui.dialog.confirm({
         title:"Discard uncertain first draft?",
-        message:receipt.id+"\nOnly do this after reviewing native inbox/history. This removes the local draft without sending or cancelling a native message.",
+        message:receipt.id+"\n"+(matched?"After reviewing native inbox/history, remove only the local first draft. No native message is sent or cancelled.":"The receipt no longer matches the first draft. Clear only the receipt after reviewing native history; every draft is preserved."),
         label:{confirm:"Discard local draft",cancel:"Keep reservation"},
       });
       if(!ok||sessionID()!==id)return;
       await updateDrafts(state=>{
         const current=state.sessions[id]??[];
         if(state.admissions?.[id]?.id!==receipt.id||current.length!==rows.length||current.some((value,index)=>value!==rows[index]))throw new Error("Drafts changed.");
-        state.sessions[id]=current.slice(1);
+        if(matched) state.sessions[id]=current.slice(1);
         delete state.admissions[id];
       });
     }
