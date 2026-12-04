@@ -31,6 +31,9 @@ Docs: https://github.com/ByBrawe/OpenCode-Queue-Manager
 `;
 
 export function parseArgs(argv) {
+  // Help must never execute or reject a valid positional command simply
+  // because --help appeared before it.
+  if (argv.includes('-h') || argv.includes('--help')) return {command:'help',options:{method:'auto',platform:'opencode',dryRun:false,yes:false,json:argv.includes('--json')}};
   const options = { method: 'auto', platform: 'opencode', dryRun: false, yes: false, json: false };
   let command;
   for (let i = 0; i < argv.length; i++) {
@@ -96,7 +99,7 @@ export function systemRun(command, args = []) {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
-    timeout: 120000,
+    timeout: args[0] === '--version' || (command === 'opencode' && args[0] === 'plugin' && args[1] === 'list') ? 10000 : 120000,
   });
   return { code: result.status, stdout: result.stdout || '', stderr: result.stderr || '', error: result.error?.code };
 }
@@ -110,7 +113,10 @@ export async function execute(argv, deps = {}) {
   let configPath = options.config || defaultPath;
   if (command === 'help') return { help: USAGE };
   if (command === 'platforms') return { platforms };
-  const version = run('opencode', ['--version']);
+  const configOnly = options.method === 'config' && ['install','uninstall'].includes(command);
+  const npmOnly = ['install-opencode','uninstall-opencode'].includes(command);
+  // Explicit file-mode operations do not depend on a CLI executable.
+  const version = configOnly || npmOnly ? {code:null,stdout:'',stderr:''} : run('opencode', ['--version']);
   const cliFound = version.code === 0;
   const versionText = (version.stdout || version.stderr || '').trim();
   const cliV2 = cliFound && parseOpenCodeMajor(versionText) >= 2;
@@ -180,7 +186,7 @@ export async function execute(argv, deps = {}) {
     }
     if (options.dryRun) return { changed: true, dryRun: true, command: `npm ${args.join(' ')}`, note: 'Only OpenCode CLI; Desktop is unaffected' };
     const output = run('npm', args);
-    if (output.code !== 0) throw new Error(`npm command failed: ${output.stderr.trim().slice(0, 500) || output.error || 'unknown error'}`);
+    if (output.code !== 0) throw new Error(`npm command failed: ${String(output.stderr || output.stdout || '').trim().slice(0, 500) || output.error || 'unknown error'}`);
     return { changed: true, command: `npm ${args.join(' ')}`, note: 'Desktop app and user settings are untouched' };
   }
   if (command === 'update' && (options.method === 'config' || !cliV2)) {
@@ -197,6 +203,6 @@ export async function execute(argv, deps = {}) {
   const args = ['plugin', subcommand, PACKAGE];
   if (options.dryRun) return { changed: true, dryRun: true, method: 'cli', command: `opencode ${args.join(' ')}` };
   const output = run('opencode', args);
-  if (output.code !== 0) throw new Error(`OpenCode plugin ${subcommand} failed: ${(output.stderr || output.stdout).trim().slice(0, 500)}`);
+  if (output.code !== 0) throw new Error(`OpenCode plugin ${subcommand} failed: ${String(output.stderr || output.stdout || '').trim().slice(0, 500) || output.error || 'unknown error'}`);
   return { changed: true, method: 'cli', command: `opencode ${args.join(' ')}`, note: 'Reload OpenCode Desktop/TUI to see plugin changes.' };
 }

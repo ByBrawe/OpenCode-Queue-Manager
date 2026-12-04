@@ -1,4 +1,4 @@
-import { readFile, mkdir, writeFile, rename, rm, lstat } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, rename, rm, lstat, open, link } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -56,13 +56,16 @@ export function stripJsonc(source) {
 }
 
 export function parseConfig(source) {
-  const parsed = JSON.parse(stripJsonc(source));
+  const cleaned = stripJsonc(source);
+  const parsed = JSON.parse(cleaned);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('OpenCode config must contain a JSON object');
   }
   if ('plugins' in parsed && !Array.isArray(parsed.plugins)) {
     throw new Error('OpenCode config plugins setting is not an array; refused to overwrite it');
   }
+  // Also detect duplicate root plugin properties in read-only doctor mode.
+  findRoot(cleaned);
   return parsed;
 }
 
@@ -303,13 +306,42 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
     await writeFile(backup, original, { mode: 0o600, flag: 'wx' });
   }
   const tmp = join(dirname(configPath), `.opencode-queue-manager-${randomUUID()}.tmp`);
+  let handle;
+  let created = false;
   try {
-    await writeFile(tmp, plan.content, { mode: 0o600, flag: 'wx' });
+    handle = await open(tmp, 'wx', 0o600);
+    created = true;
+    await handle.writeFile(plan.content, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
     await assertUnchanged();
-    await rename(tmp, configPath);
-  } catch (error) {
-    await rm(tmp, { force: true }).catch(() => {});
-    throw error;
+    if (!exists) {
+      // Atomic no-replace publication: a concurrent creation must win.
+      // rename(tmp, configPath) would overwrite it even after our last read.
+      try { await link(tmp, configPath); }
+      catch (error) {
+        if (error.code === 'EEXIST') throw new Error('Another process created the OpenCode config; retry after reviewing it');
+        if (['ENOTSUP','EOPNOTSUPP','ENOSYS','EPERM','EACCES'].includes(error.code)) {
+          throw new Error('This filesystem cannot safely publish a new config without replacing an existing file. Create the config explicitly or use the official OpenCode CLI.');
+        }
+        throw error;
+      }
+    } else {
+      // Antivirus/indexers may briefly hold the destination on Windows.
+      // Every retry must still see the same snapshot before replacement.
+      for (let attempt=0; ; attempt++) {
+        await assertUnchanged();
+        try { await rename(tmp, configPath); break; }
+        catch (error) {
+          if (attempt >= 5 || !['EPERM','EACCES','EBUSY','EEXIST','EAGAIN'].includes(error.code)) throw error;
+          await new Promise(resolve=>setTimeout(resolve,25*(attempt+1)));
+        }
+      }
+    }
+  } finally {
+    if (handle) await handle.close().catch(()=>{});
+    if (created) await rm(tmp, {force:true}).catch(()=>{});
   }
   return { changed: true, configPath, backup, method: 'config' };
 }
