@@ -13,6 +13,7 @@ export function defaultConfigPath({ home = homedir(), env = process.env } = {}) 
 /** Replace JSONC comments with spaces, preserving all offsets for precise editing. */
 export function stripJsonc(source) {
   const out = String(source).split('');
+  if (out[0] === '\uFEFF') out[0] = ' '; // Windows UTF-8 BOM, preserve offsets.
   let string = false;
   for (let i = 0; i < out.length; i++) {
     const ch = source[i];
@@ -128,6 +129,74 @@ function enableManagedEntry(item) {
   return typeof item === 'string' ? target.slice(1) : { ...item, package: target.slice(1) };
 }
 
+// Scan only top-level plugin entries. Comments are masked, not removed, so
+// token ranges retain their offsets in the original JSONC file.
+function pluginEntrySpans(masked, property) {
+  const entries = [];
+  let start = -1;
+  let depth = 0;
+  const finish = (end, comma) => {
+    if (start < 0) return;
+    while (end > start && /\s/.test(masked[end - 1])) end--;
+    entries.push({ start, end, comma });
+    start = -1;
+  };
+  for (let i = property.start + 1; i < property.end - 1; i++) {
+    const char = masked[i];
+    if (start < 0 && /\s/.test(char)) continue;
+    if (char === ',' && depth === 0) {
+      finish(i, i);
+      continue;
+    }
+    if (start < 0) start = i;
+    if (char === '"') { i = closeString(masked, i); continue; }
+    if (char === '{' || char === '[') depth++;
+    else if (char === '}' || char === ']') depth--;
+  }
+  finish(property.end - 1, undefined);
+  if (depth !== 0) throw new Error('Unbalanced plugins array');
+  return entries;
+}
+
+function applyConfigEdits(source, edits) {
+  let content = source;
+  for (const {start,end,text} of edits.sort((a,b) => b.start-a.start || b.end-a.end)) {
+    content = content.slice(0,start) + text + content.slice(end);
+  }
+  return content;
+}
+
+function editPluginArray(original, property, before, keep, enabledIndex, chosen, append) {
+  const spans = pluginEntrySpans(stripJsoncCommentsOnly(original), property);
+  if (spans.length !== before.length) throw new Error('Plugin array offsets could not be verified');
+  const edits = [];
+  const kept = spans.flatMap((span,i) => keep[i] ? [i] : []);
+  // Delete only this package's tokens and surplus separators; preserve
+  // comments/whitespace and every untouched plugin entry verbatim.
+  for (const [i,span] of spans.entries()) {
+    if (!keep[i]) edits.push({start:span.start,end:span.end,text:''});
+    else if (i === enabledIndex && !isEnabledManagedEntry(before[i])) {
+      edits.push({start:span.start,end:span.end,text:JSON.stringify(chosen)});
+    }
+    if (span.comma !== undefined && (!keep[i] || i === kept.at(-1)) && !append) {
+      edits.push({start:span.comma,end:span.comma+1,text:''});
+    }
+  }
+  if (append) {
+    const closing = property.end - 1;
+    const last = spans.at(-1);
+    const line = original.slice(0,property.start).split(/\r?\n/).at(-1) || '';
+    const indent = /^\s*/.exec(line)?.[0] || '  ';
+    const newline = original.includes('\r\n') ? '\r\n' : '\n';
+    const needsComma = !!last && last.comma === undefined;
+    let prefix = '';
+    if (needsComma && last.end === closing) prefix = ',';
+    else if (needsComma) edits.push({start:last.end,end:last.end,text:','});
+    edits.push({start:closing,end:closing,text:prefix+newline+indent+'  '+JSON.stringify(chosen)+newline+indent});
+  }
+  return applyConfigEdits(original,edits);
+}
+
 /** Return new config text with unrelated properties/comments untouched. */
 export function planConfigChange(source, action) {
   if (action !== 'install' && action !== 'uninstall') throw new Error('Unknown config action');
@@ -136,26 +205,23 @@ export function planConfigChange(source, action) {
   const before = data.plugins ?? [];
   const clean = stripJsonc(original);
   const { rootStart, rootEnd, property } = findRoot(clean);
-  // Preserve an existing enabled registration (including a pin and options).
-  // Re-enable a disabled registration rather than replacing its configuration.
-  const active = before.filter(isEnabledManagedEntry);
-  if (action === 'install' && active.length > 1) {
-    throw new Error('Multiple enabled Queue Manager entries; resolve them manually to preserve plugin options');
+  // Preserve the exact enabled registration, including its position, pin
+  // and options. Ambiguous disabled configurations also require review.
+  const managed = before.flatMap((item,i) => isManagedEntry(item) ? [i] : []);
+  const active = managed.filter(i => isEnabledManagedEntry(before[i]));
+  if (action === 'install' && (active.length > 1 || (!active.length && managed.length > 1))) {
+    throw new Error('Multiple Queue Manager registrations; resolve their pins/options manually before installation');
   }
-  const first = before.findIndex(isManagedEntry);
-  const chosen = active[0] ?? (first >= 0 ? enableManagedEntry(before[first]) : PACKAGE);
-  const next = action === 'uninstall'
-    ? before.filter(p => !isManagedEntry(p))
-    : first < 0
-      ? [...before, chosen]
-      : before.flatMap((p,i) => i === first ? [chosen] : isManagedEntry(p) ? [] : [p]);
+  const enabledIndex = action === 'install' ? (active[0] ?? managed[0] ?? -1) : -1;
+  const chosen = enabledIndex < 0 ? PACKAGE : isEnabledManagedEntry(before[enabledIndex]) ? before[enabledIndex] : enableManagedEntry(before[enabledIndex]);
+  const append = action === 'install' && enabledIndex < 0;
+  const keep = before.map((item,i) => !isManagedEntry(item) || i === enabledIndex);
+  const next = before.flatMap((item,i) => keep[i] ? [i === enabledIndex ? chosen : item] : []);
+  if (append) next.push(chosen);
   if (JSON.stringify(before) === JSON.stringify(next)) return { changed: false, content: original, entries: next };
   let content;
   if (property) {
-    const line = original.slice(0, property.start).split(/\r?\n/).pop() || '';
-    const indent = /^\s*/.exec(line)?.[0] || '  ';
-    const array = JSON.stringify(next, null, 2).replace(/\n/g, `\n${indent}`);
-    content = original.slice(0, property.start) + array + original.slice(property.end);
+    content = editPluginArray(original, property, before, keep, enabledIndex, chosen, append);
   } else {
     if (action === 'uninstall') return { changed: false, content: original, entries: next };
     // Detect an existing trailing comma in the JSONC so we never add a double comma.
@@ -176,6 +242,7 @@ function stripJsoncCommentsOnly(text) {
   // A trailing comma differs from whitespace in JSONC; preserve original comma bytes.
   const source = String(text);
   const out = source.split('');
+  if (out[0] === '\uFEFF') out[0] = ' ';
   let quoted = false;
   for (let i = 0; i < source.length; i++) {
     if (quoted) {
