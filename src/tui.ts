@@ -218,7 +218,10 @@ export default Plugin.define({
             return snapshot[accepted];
           },
           accept: async (text) => {
-            await ctx.client.session.prompt({ sessionID: id, text, delivery: "queue" });
+            const item = await ctx.client.session.prompt({ sessionID: id, text, delivery: "queue" });
+            if (!item || typeof item.id !== "string" || item.sessionID !== id || item.type !== "user") {
+              throw new Error("Unconfirmed queue admission. Review native pending messages before retrying.");
+            }
             accepted += 1;
           },
           dropAccepted: async (text) => {
