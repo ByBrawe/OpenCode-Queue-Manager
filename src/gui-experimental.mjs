@@ -9,14 +9,14 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { isCancelableUserPrompt } from "./queue-core.mjs";
+import { isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
 const MAX_DRAFTS = 2000;
 const MAX_IMPORT = 1000;
 const PER_PAGE = 75;
-const DRAFT_SCHEMA = Schema.Struct({ items: Schema.Array(Schema.String) });
+const DRAFT_SCHEMA = Schema.Struct({ items: Schema.Array(Schema.String), admission: Schema.optional(Schema.Struct({ id: Schema.String, sessionID: Schema.String, text: Schema.String })) });
 function assertRepeat(raw, t) {
   if (String(raw).trim() === "") throw new Error(t("error.countEmpty"));
   const n = Number(raw);
@@ -102,7 +102,7 @@ function element(tag, className, textValue) {
 function button(text, handler, className) {
   const node = element("button", className, text);
   node.type = "button";
-  node.addEventListener("click", () => { void handler(); });
+  node.addEventListener("click", () => { Promise.resolve().then(handler).catch(err => console.error("[Queue Manager]", err)); });
   return node;
 }
 function input(type, placeholder, className) {
@@ -176,10 +176,10 @@ function QueueView(ctx, props) {
   let dragged = null;
   let highlightedDrop = null;
   const current = () => [...(draftStore().value?.items ?? [])];
-  const replaceDrafts = (ref, store, expected, next) => {
+  const admission = () => draftStore().value?.admission;
+  const mutateDrafts = (ref, store, expected, mutate) => {
     if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
     if (!store.ready()) throw new Error(t("error.draftsLoading"));
-    const bounded = limitDrafts(next, t);
     let applied = false;
     // Persisted.update returns void and can defer while opening a store.
     // Do not allow a delayed callback to mutate a subsequently opened store.
@@ -187,13 +187,35 @@ function QueueView(ctx, props) {
     try {
       store.update((draft) => {
         if (!live || !sameSession(ref) || !sameRows(expected, draft.items)) return;
-        draft.items = bounded;
+        mutate(draft);
         applied = true;
       });
     } finally { live = false; }
     if (!applied) throw new Error(t("error.draftsChanged"));
   };
-  const save = (rows) => replaceDrafts(scopeRef(), draftStore(), current(), rows);
+  const save = (rows) => {
+    const bounded = limitDrafts(rows,t);
+    mutateDrafts(scopeRef(), draftStore(), current(), draft => {
+      if (draft.admission) throw new Error(t("error.admissionPending"));
+      draft.items = bounded;
+    });
+  };
+  async function discardUncertain() {
+    if(busy()) return;
+    const ref=scopeRef(), store=draftStore(), receipt=admission(), rows=current();
+    if(!receipt || !sameSession(ref) || !store.ready() || rows[0]!==receipt.text) return;
+    setBusy(true);
+    try {
+      const ok=await ctx.dialogs.confirm({title:t("resolveAdmission"),description:receipt.id+"\n"+t("resolveAdmissionHelp"),confirm:t("resolveAdmission"),danger:true});
+      if(!ok || !sameSession(ref)) return;
+      mutateDrafts(ref,store,rows,draft=>{
+        if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
+        draft.items=rows.slice(1);delete draft.admission;
+      });
+      clearSelection();notice(t("resolvedAdmission"));
+    }catch(err){if(!disposed)error(err);}
+    finally{setBusy(false);}
+  }
   const clearSelection = () => { setSelected([]); setPage(0); };
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
@@ -267,7 +289,7 @@ function QueueView(ctx, props) {
     try {
       const ok = await ctx.dialogs.confirm({
       title: t("sendAll"),
-      description: `${rows.length} → ${ref.id}. ${t("sendSafety")}`,
+      description: `${rows.length} → ${ref.id}. ${t("sendSafety")}${admission() ? "\n" + t("retryAdmission") : ""}`,
       confirm: t("sendAll"),
     });
       if (!ok) return;
@@ -276,21 +298,29 @@ function QueueView(ctx, props) {
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         const currentRows = [...(store.value?.items ?? [])];
         if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
-        const accepted = await ref.client.session.prompt({ sessionID: ref.id, text: rows[sent], delivery: "queue" });
-        const item = accepted?.data ?? accepted;
-        if (!item || typeof item.id !== "string" || item.sessionID !== ref.id || item.type !== "user") {
-          throw new Error("Unconfirmed queue admission; review the native inbox before retrying.");
-        }
+
+        let receipt;
+        mutateDrafts(ref, store, currentRows, draft => {
+          receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
+          draft.admission = receipt;
+        });
+        // GUI writes are live-synchronous when ready, but the host persists
+        // them asynchronously. This reduces duplicate retries; it cannot
+        // promise crash-proof exactly-once delivery.
+        if (!sameSession(ref) || store.value?.admission?.id !== receipt.id) throw new Error(t("error.admissionPending"));
+        const accepted = await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}});
+        if (!matchesQueueAdmission(accepted,receipt)) throw new Error(t("error.admissionPending"));
         sent += 1;
-        // The store can be disposed or reopened in another directory. Retain
-        // the draft for review if its scope changed after host admission.
-        if (!sameSession(ref)) throw new Error(t("error.sessionChanged") + " Review the native inbox before retrying.");
-        replaceDrafts(ref, store, currentRows, currentRows.slice(1));
+        if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
+        mutateDrafts(ref,store,currentRows,draft=>{
+          if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
+          draft.items=currentRows.slice(1); delete draft.admission;
+        });
         if (sent % 10 === 0) setStatus(`${sent}/${rows.length} ${t("pendingWord")}…`);
       }
       if (sameSession(ref)) clearSelection();
       notice(`${sent} ${t("pendingWord")} ✓`);
-    } catch (err) { error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
+    } catch (err) { if (!disposed && sameSession(ref)) error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
     finally { setBusy(false); await refreshInbox(); }
   }
 
@@ -513,9 +543,9 @@ function QueueView(ctx, props) {
   const searchBox = input("search", "", "oqm-search"); localize(searchBox, "search", "placeholder");
   searchBox.addEventListener("input", () => { setSearch(searchBox.value); setPage(0); });
   tools.append(searchBox);
-  tools.append(button("A-Z", () => { if (!busy()) { save(current().sort((a,b) => a.localeCompare(b, language()))); clearSelection(); } }));
-  tools.append(button("Z-A", () => { if (!busy()) { save(current().sort((a,b) => b.localeCompare(a, language()))); clearSelection(); } }));
-  tools.append(langButton("reverse", () => { if (!busy()) { save(current().reverse()); clearSelection(); } }));
+  tools.append(button("A-Z", () => { if (!busy() && !admission()) { save(current().sort((a,b) => a.localeCompare(b, language()))); clearSelection(); } }));
+  tools.append(button("Z-A", () => { if (!busy() && !admission()) { save(current().sort((a,b) => b.localeCompare(a, language()))); clearSelection(); } }));
+  tools.append(langButton("reverse", () => { if (!busy() && !admission()) { save(current().reverse()); clearSelection(); } }));
   listSection.append(tools);
   const selectTools = element("div", "oqm-row");
   const selectCount = element("span", "oqm-sub oqm-flex");
@@ -554,7 +584,10 @@ function QueueView(ctx, props) {
   paging.append(langButton("next", () => setPage(page() + 1))); listSection.append(paging);
   const bottom = element("div", "oqm-row");
   bottom.append(langButton("clearAll", clearAll, "oqm-danger"));
-  bottom.append(langButton("sendAll", publish, "oqm-primary")); listSection.append(bottom);
+  const sendButton=langButton("sendAll",publish,"oqm-primary");
+  const resolveButton=langButton("resolveAdmission",discardUncertain,"oqm-danger");
+  bottom.append(sendButton,resolveButton); listSection.append(bottom);
+  const admissionBanner=element("p","oqm-sub"); listSection.append(admissionBanner);
 
   const nativeSection = element("div", "oqm-section");
   nativeSection.append(localize(element("div", "oqm-sub"), "nativeHelp"));
@@ -586,7 +619,13 @@ function QueueView(ctx, props) {
     const pageIndex = Math.max(0, Math.min(page(), pages - 1));
     const visible = all.slice(pageIndex * PER_PAGE, (pageIndex + 1) * PER_PAGE);
     const chosen = new Set(selected());
-    const isBusy = busy();
+    const pendingReceipt=admission();
+    const isBusy = busy() || !!pendingReceipt;
+    resolveButton.hidden=!pendingReceipt;
+    resolveButton.disabled=busy();
+    sendButton.disabled=busy() || !draftStore().ready() || !rows.length;
+    admissionBanner.hidden=!pendingReceipt;
+    admissionBanner.textContent=pendingReceipt ? t("retryAdmission")+" "+pendingReceipt.id : "";
     countLabel.textContent = `${rows.length} ${t("draftWord")} / ${native().length} ${t("pendingWord")}`;
     selectCount.textContent = `${chosen.size} ${t("selectedWord")} / ${all.length} ${t("matchedWord")}`;
     for (const action of bulkButtons) action.disabled = isBusy || chosen.size === 0;

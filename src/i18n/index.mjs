@@ -45,6 +45,11 @@ const fallback = {
     "error.dragChanged": "Drafts changed while dragging. Try again.",
     "error.listChanged": "Draft list changed. Try again.",
     "error.sessionShort": "Session changed.",
+    "error.admissionPending": "An unresolved admission exists. Review the native inbox/history and retry using its saved ID, or discard the local first draft.",
+    "retryAdmission": "Unresolved admission: retry uses the saved message ID. Review native inbox/history first.",
+    "resolveAdmission": "Discard uncertain first draft",
+    "resolveAdmissionHelp": "After reviewing native inbox/history, discard only the first local draft. This neither sends nor cancels a native message.",
+    "resolvedAdmission": "Local draft discarded; native messages unchanged.",
   },
   tr: {
     "title": "Queue Manager",
@@ -62,6 +67,11 @@ const fallback = {
     "error.dragChanged": "Liste sürükleme sırasında değişti. Yeniden dene.",
     "error.listChanged": "Liste değişti; tekrar dene.",
     "error.sessionShort": "Oturum değişti.",
+    "error.admissionPending": "Belirsiz gönderim var. Native kuyruk ve geçmişi kontrol et; aynı kayıtlı kimlikle tekrar dene veya ilk yerel taslağı sil.",
+    "retryAdmission": "Belirsiz gönderim: tekrar denemede aynı mesaj kimliği kullanılır. Önce kuyruk ve geçmişi kontrol et.",
+    "resolveAdmission": "Belirsiz ilk taslağı sil",
+    "resolveAdmissionHelp": "Kuyruk ve geçmişi kontrol ettikten sonra yalnızca ilk yerel taslağı sil. Native mesaj gönderilmez veya iptal edilmez.",
+    "resolvedAdmission": "Yerel taslak silindi; native mesajlar değişmedi.",
   },
 };
 const catalog = {};

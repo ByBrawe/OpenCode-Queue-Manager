@@ -89,3 +89,28 @@ export function isCancelableUserPrompt(item) {
   if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
   return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }
+
+
+/** A first-admission receipt. OpenCode 2.4.4 reconciles an identical message ID
+ * with an existing pending or delivered user message. Never reuse it for
+ * a different draft or silently retry without explicit user action.
+ */
+export function newQueueMessageID() {
+  const time=(BigInt(Date.now())*0x1000n).toString(16).padStart(12,"0");
+  return "msg_"+time+globalThis.crypto.randomUUID().replaceAll("-","");
+}
+export function reserveQueueMessage(existing, sessionID, text) {
+  if (existing !== undefined && existing !== null) {
+    if (existing.sessionID !== sessionID || existing.text !== text ||
+        typeof existing.id !== "string" || !/^msg_[0-9a-f]{44}$/.test(existing.id)) {
+      throw new Error("Unresolved queue admission does not match the first draft. Review native history before changing drafts.");
+    }
+    return {id:existing.id,sessionID,text};
+  }
+  return {id:newQueueMessageID(),sessionID,text};
+}
+export function matchesQueueAdmission(response, reservation) {
+  const item=response?.data??response;
+  return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
+    item.payload?.metadata?.opencode_queue_manager_admission===reservation.id;
+}

@@ -10,7 +10,8 @@ import {
   MAX_BATCH,
   deleteAt,
   editAt,
-  flushDrafts,
+  reserveQueueMessage,
+  matchesQueueAdmission,
   isCancelableUserPrompt,
   moveAt,
   normalizeCount,
@@ -19,7 +20,8 @@ import {
   summarize,
 } from "./queue-core.mjs";
 
-type DraftState = { sessions: Record<string, string[]> };
+type Admission = { id: string; sessionID: string; text: string };
+type DraftState = { sessions: Record<string, string[]>; admissions?: Record<string, Admission> };
 
 type MenuOption = { title: string; value: string; description?: string };
 
@@ -27,7 +29,7 @@ export default Plugin.define({
   id: "queue.manager.tui",
   setup(ctx) {
     const [drafts, updateDrafts] = ctx.storage.store("queue-manager.drafts.v1", {
-      initial: { sessions: {} } as DraftState,
+      initial: { sessions: {}, admissions: {} } as DraftState,
     });
 
     const message = (title: string, body: string) =>
@@ -49,6 +51,7 @@ export default Plugin.define({
 
     async function storeEntries(id: string, list: string[]) {
       await updateDrafts((state) => {
+        if (state.admissions?.[id]) throw new Error("Resolve the pending admission before editing drafts.");
         state.sessions[id] = list;
       });
     }
@@ -199,46 +202,66 @@ export default Plugin.define({
 
     async function publishDrafts(id: string) {
       const snapshot = entries(id);
-      const count = snapshot.length;
-      if (!count) return;
+      if (!snapshot.length) return;
+      const previous = drafts.admissions?.[id];
       const ok = await ctx.ui.dialog.confirm({
         title: "Publish to OpenCode native queue?",
-        message: `Send ${count} messages with delivery=queue to THIS session? They may begin executing immediately as the session becomes idle. This can incur provider costs.`,
+        message: `Send ${snapshot.length} messages to this session? They can execute and incur provider costs.${previous ? "\nUnresolved admission: retry uses the same native message ID. Review history first." : ""}`,
         label: { confirm: "Publish", cancel: "Cancel" },
       });
-      if (!ok) return;
-      let sent = 0;
+      if (!ok || sessionID() !== id) return;
       let accepted = 0;
       try {
-        sent = await flushDrafts({
-          getNext: () => {
-            if (sessionID() !== id) throw new Error("Session changed; publish stopped.");
-            const rows = entries(id);
-            if (rows.length !== snapshot.length - accepted || rows.some((value, index) => value !== snapshot[accepted + index])) throw new Error("Concurrent draft change detected; inspect drafts before retrying.");
-            return snapshot[accepted];
-          },
-          accept: async (text) => {
-            const item = await ctx.client.session.prompt({ sessionID: id, text, delivery: "queue" });
-            if (!item || typeof item.id !== "string" || item.sessionID !== id || item.type !== "user") {
-              throw new Error("Unconfirmed queue admission. Review native pending messages before retrying.");
-            }
-            accepted += 1;
-          },
-          dropAccepted: async (text) => {
-            await updateDrafts((state) => {
-              const row = state.sessions[id] ?? [];
-              if (row[0] !== text || row.length !== snapshot.length - accepted + 1 || row.some((value, index) => value !== snapshot[accepted - 1 + index])) throw new Error("Concurrent draft change detected; inspect drafts before retrying.");
-              row.shift();
-            });
-          },
-        });
-      } catch (error) {
-        message("Partial publish", `${accepted} admitted, ${entries(id).length} still in drafts. Review the native inbox before retrying.`);
+        while(accepted < snapshot.length) {
+          if(sessionID() !== id) throw new Error("Session changed; publish stopped.");
+          const rows=entries(id);
+          const expected=snapshot.slice(accepted);
+          const same=(list:string[])=>list.length===expected.length&&list.every((value,index)=>value===expected[index]);
+          if(!same(rows)) throw new Error("Drafts changed; inspect the queue.");
+          let receipt: Admission | undefined;
+          await updateDrafts(state=>{
+            if(!same(state.sessions[id]??[])) throw new Error("Drafts changed.");
+            const admissions=state.admissions??(state.admissions={});
+            receipt=reserveQueueMessage(admissions[id],id,expected[0]);
+            admissions[id]=receipt;
+          });
+          if(!receipt || sessionID()!==id || drafts.admissions?.[id]?.id!==receipt.id) throw new Error("Admission reservation changed.");
+          const reserved: Admission=receipt;
+          const item=await ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}});
+          if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
+          accepted++;
+          await updateDrafts(state=>{
+            if(state.admissions?.[id]?.id!==reserved.id || !same(state.sessions[id]??[])) throw new Error("Drafts changed after admission.");
+            state.sessions[id] = expected.slice(1);
+            delete state.admissions[id];
+          });
+        }
+      } catch(error) {
+        message("Partial publish",`${accepted} confirmed. Retry uses the reserved ID; review the native inbox/history first.`);
         await reportError(error);
         return;
       }
       await ctx.data.session.pending.sync(id);
-      message("Published", `${sent} messages admitted to the native queue.`);
+      message("Published",`${accepted} messages admitted to the native queue.`);
+    }
+
+    async function resolveAdmission(id: string) {
+      const receipt=drafts.admissions?.[id];
+      if(!receipt) return;
+      const rows=entries(id);
+      if(rows[0]!==receipt.text) throw new Error("Reserved admission does not match the first draft.");
+      const ok=await ctx.ui.dialog.confirm({
+        title:"Discard uncertain first draft?",
+        message:receipt.id+"\nOnly do this after reviewing native inbox/history. This removes the local draft without sending or cancelling a native message.",
+        label:{confirm:"Discard local draft",cancel:"Keep reservation"},
+      });
+      if(!ok||sessionID()!==id)return;
+      await updateDrafts(state=>{
+        const current=state.sessions[id]??[];
+        if(state.admissions?.[id]?.id!==receipt.id||current.length!==rows.length||current.some((value,index)=>value!==rows[index]))throw new Error("Drafts changed.");
+        state.sessions[id]=current.slice(1);
+        delete state.admissions[id];
+      });
     }
 
     async function nativeInbox(id: string) {
@@ -330,7 +353,8 @@ export default Plugin.define({
             { title: "Import lines from .txt", value: "import" },
             { title: `Manage draft list (${draftCount}) - edit, reorder, delete`, value: "drafts" },
             { title: "Reverse / sort draft list", value: "sort" },
-            { title: `Publish all drafts to OpenCode native queue (${draftCount})`, value: "publish" },
+            { title: `Publish all drafts to OpenCode native queue (${draftCount})${drafts.admissions?.[id] ? " / retry reserved ID" : ""}`, value: "publish" },
+            ...(drafts.admissions?.[id] ? [{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
             { title: `View / cancel native pending messages (${pendingCount})`, value: "native" },
             { title: "Clear draft list", value: "clear-drafts" },
             { title: "Clear native queued user prompts", value: "clear-native" },
@@ -343,6 +367,7 @@ export default Plugin.define({
           if (item === "drafts") await manageDrafts(id);
           if (item === "sort") await draftSort(id);
           if (item === "publish") await publishDrafts(id);
+          if (item === "resolve-admission") await resolveAdmission(id);
           if (item === "native") await nativeInbox(id);
           if (item === "clear-drafts") await clearDrafts(id);
           if (item === "clear-native") await clearNativeUserPrompts(id);
