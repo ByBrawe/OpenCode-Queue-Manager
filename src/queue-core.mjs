@@ -5,6 +5,40 @@
 export const MAX_BATCH = 500;
 export const MAX_FILE_LINES = 1000;
 export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
+export const MAX_DRAFT_BYTES = 16 * 1024 * 1024;
+
+/** Bound aggregate UTF-8 draft text (including repeated entries). Old
+ * oversized stores remain readable and may be reduced or reordered.
+ */
+export function draftPayloadFits(next, previous = []) {
+  const encoder = new TextEncoder();
+  const sizes = new Map();
+  let bytes = 0;
+  for (const text of next) {
+    if (typeof text !== "string") return false;
+    if (text.length > MAX_DRAFT_BYTES) { bytes = MAX_DRAFT_BYTES + 1; break; }
+    let size = sizes.get(text);
+    if (size === undefined) { size = encoder.encode(text).byteLength; sizes.set(text,size); }
+    bytes += size;
+    if (bytes > MAX_DRAFT_BYTES) break;
+  }
+  if (bytes <= MAX_DRAFT_BYTES) return true;
+  // Above the limit, permit a multiset subset of the old list only.
+  // No automatic truncation; existing prompts can still be sent or deleted.
+  const counts = new Map();
+  for (const text of previous) counts.set(text,(counts.get(text)||0)+1);
+  for (const text of next) {
+    const count=counts.get(text)||0;
+    if (!count) return false;
+    counts.set(text,count-1);
+  }
+  return true;
+}
+
+export function sameAdmissionReceipt(a,b) {
+  if (a == null || b == null) return a == null && b == null;
+  return a.id===b.id && a.sessionID===b.sessionID && a.text===b.text;
+}
 
 export function normalizeCount(value, max = MAX_BATCH) {
   const n = Number(value);
@@ -194,14 +228,18 @@ export async function findQueueAdmission(client, reservation, options = {}) {
     throw new Error("Invalid saved queue admission receipt; no native lookup was performed.");
   }
   const input={sessionID:reservation.sessionID};
-  const pending=await client.session.inbox.list(input,options);
-  const items=pending?.data??pending;
-  assertNativeInbox(items,reservation.sessionID);
-  const queued=items.find(item=>item?.id===reservation.id);
-  if (queued) {
+  const pendingMatch = async () => {
+    if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
+    const pending=await client.session.inbox.list(input,options);
+    const items=pending?.data??pending;
+    assertNativeInbox(items,reservation.sessionID);
+    const queued=items.find(item=>item?.id===reservation.id);
+    if (!queued) return false;
     if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
-    return "pending";
-  }
+    return true;
+  };
+  if (await pendingMatch()) return "pending";
+  if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
     const message=response?.data??response;
@@ -214,7 +252,11 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   } catch (error) {
     const data=error?.data??error;
     if (data?._tag==="MessageNotFoundError" && data.sessionID===reservation.sessionID &&
-        data.messageID===reservation.id) return "missing";
+        data.messageID===reservation.id) {
+      // Admission or delivery may race the first read. An explicit missing
+      // history response alone is not enough to rule out a newly queued item.
+      return await pendingMatch() ? "pending" : "missing";
+    }
     throw error;
   }
 }

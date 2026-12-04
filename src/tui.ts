@@ -9,6 +9,8 @@ import { resolve } from "node:path";
 import {
   MAX_BATCH,
   MAX_IMPORT_BYTES,
+  draftPayloadFits,
+  sameAdmissionReceipt,
   assertNativeInbox,
   awaitQueueRequest,
   deleteAt,
@@ -57,7 +59,8 @@ export default Plugin.define({
     }
 
     async function storeEntries(id: string, list: string[], expected = entries(id)) {
-      if (list.length > MAX_DRAFTS) throw new Error("At most " + MAX_DRAFTS + " drafts per session.");
+      if (list.length > MAX_DRAFTS && list.length > expected.length) throw new Error("At most " + MAX_DRAFTS + " drafts per session.");
+      if (!draftPayloadFits(list,expected)) throw new Error("Draft text exceeds 16 MiB per session. Remove or send existing drafts first.");
       await updateDrafts((state) => {
         if (sessionID() !== id) throw new Error("Session changed; draft edit cancelled.");
         if (state.admissions?.[id]) throw new Error("Resolve the pending admission before editing drafts.");
@@ -300,8 +303,7 @@ export default Plugin.define({
     async function publishDrafts(id: string) {
       const snapshot = entries(id);
       if (!snapshot.length) return;
-      const previous = drafts.admissions?.[id];
-      const previousID = previous?.id;
+      const previous = drafts.admissions?.[id] ? {...drafts.admissions[id]} : undefined;
       const choice=await choose("Messages in this batch",[{title:`All ${snapshot.length} drafts`,value:"all"},...[25,50,100,200].filter(n=>n<snapshot.length).map(n=>({title:`First ${n} drafts`,value:String(n)}))]);
       if(!choice||sessionID()!==id)return;
       const limit=choice==="all"?snapshot.length:Number(choice);
@@ -327,25 +329,27 @@ export default Plugin.define({
             if(!same(state.sessions[id]??[])) throw new Error("Drafts changed.");
             const admissions=state.admissions??(state.admissions={});
             // Do not adopt a receipt created by another sender after confirmation.
-            if(admissions[id]?.id!==(accepted===0?previousID:undefined)) throw new Error("Admission reservation changed; reopen the queue.");
+            if(!sameAdmissionReceipt(admissions[id],accepted===0?previous:undefined)) throw new Error("Admission reservation changed; reopen the queue.");
             retrying=!!admissions[id];
             receipt=reserveQueueMessage(admissions[id],id,expected[0]);
             admissions[id]=receipt;
           });
-          if(!receipt || sessionID()!==id || drafts.admissions?.[id]?.id!==receipt.id) throw new Error("Admission reservation changed.");
+          if(!receipt || sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],receipt)) throw new Error("Admission reservation changed.");
           const reserved: Admission=receipt;
 
           let found=false;
           if(retrying){
             const result=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}));
-            if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id) throw new Error("Session or reservation changed.");
+            if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved)) throw new Error("Session or reservation changed.");
             found=result!=="missing";
             if(!found){
               const retry=await ctx.ui.dialog.confirm({title:"Reserved message is absent",message:reserved.id+"\nThe previous message may have been cancelled/deleted or never admitted. Sending again may start model work. Retry only if intended.",label:{confirm:"Retry",cancel:"Keep reservation"}});
               if(!retry)return;
+              if(sessionID()!==id||!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or session changed.");
+              found=(await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal})))!=="missing";
             }
           }
-          if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id || !same(entries(id))) throw new Error("Drafts or session changed.");
+          if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved) || !same(entries(id))) throw new Error("Drafts or session changed.");
           if(!found){
             const item=await nativeRequest(20000,signal=>ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal}));
             if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
@@ -354,7 +358,7 @@ export default Plugin.define({
           if(sessionID()!==id)throw new Error("Session changed after admission. The receipt is retained for review.");
           await updateDrafts(state=>{
             if(sessionID()!==id) throw new Error("Session changed after admission. The receipt is retained for review.");
-            if(state.admissions?.[id]?.id!==reserved.id || !same(state.sessions[id]??[])) throw new Error("Drafts changed after admission.");
+            if(!sameAdmissionReceipt(state.admissions?.[id],reserved) || !same(state.sessions[id]??[])) throw new Error("Drafts changed after admission.");
             state.sessions[id] = expected.slice(1);
             delete state.admissions[id];
           });

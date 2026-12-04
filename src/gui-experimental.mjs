@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { MAX_IMPORT_BYTES, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -31,8 +31,9 @@ function parseLines(raw, t) {
   if (lines.length > MAX_IMPORT) throw new Error(t("error.linesMax", { max: MAX_IMPORT }));
   return lines;
 }
-function limitDrafts(next, t) {
-  if (next.length > MAX_DRAFTS) throw new Error(t("error.draftsMax", { max: MAX_DRAFTS }));
+function limitDrafts(next, previous, t) {
+  if (next.length > MAX_DRAFTS && next.length > previous.length) throw new Error(t("error.draftsMax", { max: MAX_DRAFTS }));
+  if (!draftPayloadFits(next,previous)) throw new Error(t("error.draftBytes"));
   return next;
 }
 function summary(raw, max = 135) {
@@ -215,8 +216,9 @@ function QueueView(ctx, props) {
     if (!applied) throw new Error(t("error.draftsChanged"));
   };
   const save = (rows) => {
-    const bounded = limitDrafts(rows,t);
-    mutateDrafts(scopeRef(), draftStore(), current(), draft => {
+    const previous=current();
+    const bounded = limitDrafts(rows,previous,t);
+    mutateDrafts(scopeRef(), draftStore(), previous, draft => {
       if (draft.admission) throw new Error(t("error.admissionPending"));
       draft.items = bounded;
     });
@@ -358,7 +360,6 @@ function QueueView(ctx, props) {
     const rows = [...(store.value?.items ?? [])];
     if (!rows.length) return;
     const initialAdmission=store.value?.admission ? {...store.value.admission} : undefined;
-    const initialAdmissionID=initialAdmission?.id;
     const selectedLimit=sendLimit.value;
     const limit=selectedLimit==="all"?rows.length:Math.min(rows.length,Number(selectedLimit));
     if(!Number.isSafeInteger(limit)||limit<1)return;
@@ -382,8 +383,7 @@ function QueueView(ctx, props) {
         let receipt, retrying=false;
         mutateDrafts(ref, store, currentRows, draft => {
           // Reject another sender's receipt created after this batch was confirmed.
-          if(draft.admission?.id!==(sent===0?initialAdmissionID:undefined) ||
-            (sent===0&&initialAdmission&&(draft.admission?.sessionID!==initialAdmission.sessionID||draft.admission?.text!==initialAdmission.text)))throw new Error(t("error.draftsChanged"));
+          if(!sameAdmissionReceipt(draft.admission,sent===0?initialAdmission:undefined))throw new Error(t("error.draftsChanged"));
           retrying=!!draft.admission;
           receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
           draft.admission = receipt;
@@ -403,6 +403,8 @@ function QueueView(ctx, props) {
             const retry=await ctx.dialogs.confirm({title:t("retryMissingTitle"),description:receipt.id+"\n"+t("retryMissingHelp"),confirm:t("sendAll"),danger:true});
             if(!retry)return;
             if(stopSending())break;
+            if(!sameSession(ref)||!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+            found=(await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref))!=="missing";
           }
         }
         if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||store.value.admission.sessionID!==receipt.sessionID||store.value.admission.text!==receipt.text||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
