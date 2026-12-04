@@ -81,6 +81,23 @@ export async function flushDrafts({ getNext, accept, dropAccepted }) {
   }
 }
 
+/** Validate the complete native response before exposing cancellation controls.
+ * Unknown future item kinds remain visible, but no item from another session
+ * or ambiguous duplicate identity may be used as a cancellation target.
+ */
+export function assertNativeInbox(items, sessionID) {
+  if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
+  const ids = new Set();
+  for (const item of items) {
+    if (!item || typeof item !== "object" || item.sessionID !== sessionID ||
+        typeof item.id !== "string" || !item.id || typeof item.type !== "string" || ids.has(item.id)) {
+      throw new Error("Native inbox contains invalid or ambiguous session items.");
+    }
+    ids.add(item.id);
+  }
+  return items;
+}
+
 // Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
 export function isCancelableUserPrompt(item) {
   if (item?.type !== "user" || item.delivery !== "queue") return false;
@@ -130,7 +147,7 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   const input={sessionID:reservation.sessionID};
   const pending=await client.session.inbox.list(input,options);
   const items=pending?.data??pending;
-  if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
+  assertNativeInbox(items,reservation.sessionID);
   const queued=items.find(item=>item?.id===reservation.id);
   if (queued) {
     if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");

@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -150,6 +150,17 @@ function QueueView(ctx, props) {
   const [selected, setSelected] = createSignal([]);
   const [pendingSelected, setPendingSelected] = createSignal([]);
   const [native, setNative] = createSignal([]);
+  const [nativeReady, setNativeReady] = createSignal(false);
+  const [nativeError, setNativeError] = createSignal(false);
+  const [nativeCheckedAt, setNativeCheckedAt] = createSignal(0);
+  const [nativeSearch, setNativeSearch] = createSignal("");
+  const [nativePage, setNativePage] = createSignal(0);
+  const nativeMatches = createMemo(() => {
+    const query = nativeSearch().trim().toLocaleLowerCase(language());
+    return native().map((row,index)=>({row,index})).filter(({row}) =>
+      !query || [asMessage(row),row.id,row.type,row.delivery].some(value=>String(value??"").toLocaleLowerCase(language()).includes(query)));
+  });
+  let lastDraftRows;
   const [busy, setBusy] = createSignal(false);
   const [status, setStatus] = createSignal("");
   const [loading, setLoading] = createSignal(false);
@@ -235,12 +246,19 @@ function QueueView(ctx, props) {
     setLoading(true);
     try {
       const response = await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: controller.signal });
-      if (controller.signal.aborted || seq !== token || !sameSession(ref)) return;
-      if (!Array.isArray(response)) throw new Error("Invalid native inbox response");
-      setNative(response);
-      setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key && isCancelableUserPrompt(item))));
-    } catch (err) {
-      if (seq === token && sameSession(ref)) error(err);
+      if (seq !== token || !sameSession(ref)) return;
+      if (controller.signal.aborted) throw new Error("Native inbox request timed out.");
+      const rows=assertNativeInbox(response,ref.id);
+      const cancelable=new Set(rows.filter(isCancelableUserPrompt).map(item=>item.id));
+      setNative(rows);
+      setPendingSelected((was) => was.filter(key => cancelable.has(key)));
+      setNativeError(false); setNativeReady(true); setNativeCheckedAt(Date.now());
+    } catch {
+      if (seq === token && sameSession(ref)) {
+        // Keep the last successful snapshot for inspection, never for mutation.
+        // Automatic polling must not repeatedly display error toasts.
+        setNativeReady(false); setNativeError(true); setPendingSelected([]);
+      }
     } finally {
       clearTimeout(timeout);
       if (inboxController === controller) inboxController = undefined;
@@ -345,8 +363,7 @@ function QueueView(ctx, props) {
         });
         if (sent % 10 === 0) setStatus(`${sent}/${rows.length} ${t("pendingWord")}…`);
       }
-      if (sameSession(ref)) clearSelection();
-      notice(`${sent} ${t("pendingWord")} ✓`);
+      if (sameSession(ref)) { clearSelection(); notice(`${sent} ${t("pendingWord")} ✓`); }
     } catch (err) { if (!disposed && sameSession(ref)) error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
     finally { setBusy(false); if (!disposed) await refreshInbox(undefined, true); }
   }
@@ -478,7 +495,7 @@ function QueueView(ctx, props) {
     finally { setBusy(false); }
   }
   async function cancelNative(all = false) {
-    if (busy()) return;
+    if (busy() || loading() || !nativeReady()) return;
     const ref = scopeRef();
     if (!ref?.connected || !sameSession(ref)) return;
     const selectedSet = new Set(pendingSelected());
@@ -494,7 +511,7 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-      const live = await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: AbortSignal.timeout(10000) });
+      const live = assertNativeInbox(await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: AbortSignal.timeout(10000) }),ref.id);
       const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
         if (!cancelable.has(item.id)) continue;
@@ -578,13 +595,13 @@ function QueueView(ctx, props) {
   const selectCount = element("span", "oqm-sub oqm-flex");
   selectTools.append(selectCount);
   selectTools.append(langButton("selectMatches", () => {
-    const indices = current().map((text,i) => ({text,i})).filter(({text}) => text.toLocaleLowerCase("tr").includes(search().toLocaleLowerCase("tr"))).map(({i}) => i);
+    const indices = current().map((text,i) => ({text,i})).filter(({text}) => text.toLocaleLowerCase(language()).includes(search().toLocaleLowerCase(language()))).map(({i}) => i);
     setSelected(indices);
   }));
   selectTools.append(langButton("selectPage", () => {
     if (busy()) return;
-    const query = search().toLocaleLowerCase("tr");
-    const found = current().map((text, index) => ({ text, index })).filter(({text}) => text.toLocaleLowerCase("tr").includes(query));
+    const query = search().toLocaleLowerCase(language());
+    const found = current().map((text, index) => ({ text, index })).filter(({text}) => text.toLocaleLowerCase(language()).includes(query));
     const lastPage = Math.max(0, Math.ceil(found.length / PER_PAGE) - 1);
     const offset = Math.max(0, Math.min(page(), lastPage)) * PER_PAGE;
     const visible = found.slice(offset, offset + PER_PAGE).map(({ index }) => index);
@@ -620,10 +637,29 @@ function QueueView(ctx, props) {
   nativeSection.append(localize(element("div", "oqm-sub"), "nativeHelp"));
   const nativeActions = element("div", "oqm-row");
   nativeActions.append(langButton("refresh", () => refreshInbox(undefined, true)));
-  nativeActions.append(langButton("cancelSelected", () => cancelNative(false), "oqm-danger"));
-  nativeActions.append(langButton("cancelAll", () => cancelNative(true), "oqm-danger"));
+  const cancelSelectedButton=langButton("cancelSelected", () => cancelNative(false), "oqm-danger");
+  const cancelAllButton=langButton("cancelAll", () => cancelNative(true), "oqm-danger");
+  nativeActions.append(cancelSelectedButton,cancelAllButton);
   nativeSection.append(nativeActions);
+  const nativeFreshness=element("p","oqm-sub");nativeFreshness.setAttribute("role","status");nativeSection.append(nativeFreshness);
+  const nativeTools=element("div","oqm-row");
+  const nativeSearchBox=input("search","","oqm-search");localize(nativeSearchBox,"search","placeholder");localize(nativeSearchBox,"search","ariaLabel");
+  nativeSearchBox.addEventListener("input",()=>{setNativeSearch(nativeSearchBox.value);setNativePage(0);});
+  nativeTools.append(nativeSearchBox);
+  const selectNativePage=langButton("selectPage",()=>{
+    if(busy()||loading()||!nativeReady())return;
+    const matches=nativeMatches(),page=Math.min(nativePage(),Math.max(0,Math.ceil(matches.length/PER_PAGE)-1));
+    const ids=matches.slice(page*PER_PAGE,(page+1)*PER_PAGE).map(({row})=>row).filter(isCancelableUserPrompt).map(row=>row.id);
+    setPendingSelected(was=>[...new Set([...was,...ids])]);
+  });
+  const clearNativeSelection=langButton("clearSelection",()=>setPendingSelected([]));
+  nativeTools.append(selectNativePage,clearNativeSelection);nativeSection.append(nativeTools);
+  const nativeCount=element("p","oqm-sub");nativeSection.append(nativeCount);
   const nativeList = element("div", "oqm-list"); nativeSection.append(nativeList);
+  const nativePaging=element("div","oqm-row"),nativePageLabel=element("span","oqm-sub oqm-flex");
+  const nativePrevious=langButton("previous",()=>setNativePage(Math.max(0,nativePage()-1)));
+  const nativeNext=langButton("next",()=>setNativePage(Math.min(nativePage()+1,Math.max(0,Math.ceil(nativeMatches().length/PER_PAGE)-1))));
+  nativePaging.append(nativePrevious,nativePageLabel,nativeNext);nativeSection.append(nativePaging);
 
   root.append(repeatSection, pasteSection, listSection, nativeSection);
   const statusLabel = element("div", "oqm-status"); statusLabel.setAttribute("role", "status"); root.append(statusLabel);
@@ -640,8 +676,12 @@ function QueueView(ctx, props) {
   });
   createEffect(() => {
     const rows = current();
-    const query = search().toLocaleLowerCase("tr");
-    const all = rows.map((text, index) => ({ text, index })).filter(({text}) => text.toLocaleLowerCase("tr").includes(query));
+    // Index selections must not survive an externally replaced/reordered list.
+    const changed=lastDraftRows&&!sameRows(lastDraftRows,rows);
+    lastDraftRows=rows;
+    if(changed)setSelected([]);
+    const query = search().toLocaleLowerCase(language());
+    const all = rows.map((text, index) => ({ text, index })).filter(({text}) => text.toLocaleLowerCase(language()).includes(query));
     const pages = Math.max(1, Math.ceil(all.length / PER_PAGE));
     const pageIndex = Math.max(0, Math.min(page(), pages - 1));
     const visible = all.slice(pageIndex * PER_PAGE, (pageIndex + 1) * PER_PAGE);
@@ -653,7 +693,7 @@ function QueueView(ctx, props) {
     sendButton.disabled=busy() || !draftStore().ready() || !rows.length;
     admissionBanner.hidden=!pendingReceipt;
     admissionBanner.textContent=pendingReceipt ? t("retryAdmission")+" "+pendingReceipt.id : "";
-    countLabel.textContent = `${rows.length} ${t("draftWord")} / ${native().length} ${t("pendingWord")}`;
+    countLabel.textContent = `${rows.length} ${t("draftWord")} / ${nativeReady()?native().length:"?"} ${t("pendingWord")}`;
     selectCount.textContent = `${chosen.size} ${t("selectedWord")} / ${all.length} ${t("matchedWord")}`;
     for (const action of bulkButtons) action.disabled = isBusy || chosen.size === 0;
     pageLabel.textContent = `${pageIndex + 1}/${pages} ${t("pageWord")}`;
@@ -692,27 +732,38 @@ function QueueView(ctx, props) {
       item.append(check, handle, element("span", "oqm-index", String(row.index + 1).padStart(3,"0")));
       const msg = element("div", "oqm-content", summary(row.text, 600)); item.append(msg);
       const actions = element("div", "oqm-row");
-      const up = button("↑", () => reorder(row.index, row.index - 1)); up.title = t("singleUp"); up.disabled = isBusy || row.index === 0;
-      const down = button("↓", () => reorder(row.index, row.index + 1)); down.title = t("singleDown"); down.disabled = isBusy || row.index === rows.length - 1;
-      const editBtn = button(t("edit"), () => edit(row.index)); editBtn.disabled = isBusy;
+      const freshRow=()=>sameRows(rows,current());
+      const up = button("↑", () => {if(freshRow())reorder(row.index, row.index - 1);}); up.title = t("singleUp"); up.disabled = isBusy || row.index === 0;
+      const down = button("↓", () => {if(freshRow())reorder(row.index, row.index + 1);}); down.title = t("singleDown"); down.disabled = isBusy || row.index === rows.length - 1;
+      const editBtn = button(t("edit"), () => {if(freshRow())return edit(row.index);}); editBtn.disabled = isBusy;
       const duplicate = button("+", () => {
-        if (busy()) return;
+        if (busy()||!freshRow()) return;
         const now = current();
         now.splice(row.index + 1, 0, row.text);
         try { save(now); clearSelection(); } catch(err) { error(err); }
       }); duplicate.title = t("duplicate"); duplicate.disabled = isBusy;
-      const top = button("⇡", () => reorder(row.index, 0)); top.title = t("singleTop"); top.disabled = isBusy || row.index === 0;
-      const end = button("⇣", () => reorder(row.index, rows.length - 1)); end.title = t("singleEnd"); end.disabled = isBusy || row.index === rows.length - 1;
+      const top = button("⇡", () => {if(freshRow())reorder(row.index, 0);}); top.title = t("singleTop"); top.disabled = isBusy || row.index === 0;
+      const end = button("⇣", () => {if(freshRow())reorder(row.index, rows.length - 1);}); end.title = t("singleEnd"); end.disabled = isBusy || row.index === rows.length - 1;
       actions.append(up, down, top, end, editBtn, duplicate); item.append(actions); draftList.append(item);
     }
   });
   createEffect(() => {
     const rows = native(); const chosen = new Set(pendingSelected());
-    const isBusy = busy();
+    const ready=nativeReady(),refreshing=loading(),matches=nativeMatches();
+    const isBusy = busy()||refreshing||!ready;
+    const pages=Math.max(1,Math.ceil(matches.length/PER_PAGE)),pageIndex=Math.min(nativePage(),pages-1);
+    const visible=matches.slice(pageIndex*PER_PAGE,(pageIndex+1)*PER_PAGE);
+    nativeFreshness.textContent=nativeError()?t("nativeUnavailable"):refreshing?t("loadingNative"):ready?t("nativeUpdated",{time:new Date(nativeCheckedAt()).toLocaleTimeString(language())}):t("nativeUnknown");
+    nativeCount.textContent=t("nativeMatches",{shown:matches.length,total:rows.length,selected:chosen.size});
+    nativePageLabel.textContent=(pageIndex+1)+"/"+pages+" "+t("pageWord");
+    nativePrevious.disabled=pageIndex===0;nativeNext.disabled=pageIndex+1>=pages;
+    cancelSelectedButton.disabled=isBusy||!chosen.size;
+    cancelAllButton.disabled=isBusy||!rows.some(isCancelableUserPrompt);
+    selectNativePage.disabled=isBusy||!visible.some(({row})=>isCancelableUserPrompt(row));
+    clearNativeSelection.disabled=!chosen.size;
     wipe(nativeList);
-    if (loading() && !rows.length) nativeList.append(element("div", "oqm-item oqm-muted", t("loadingNative")));
-    else if (!rows.length) nativeList.append(element("div", "oqm-item oqm-muted", t("emptyNative")));
-    rows.forEach((row, i) => {
+    if (!visible.length) nativeList.append(element("div","oqm-item oqm-muted",refreshing?t("loadingNative"):!ready?t("nativeUnknown"):rows.length?t("emptyDraft"):t("emptyNative")));
+    visible.forEach(({row,index:i}) => {
       const item = element("div", "oqm-item");
       if (isCancelableUserPrompt(row)) {
         const check = input("checkbox", "", ""); check.checked = chosen.has(row.id); check.disabled = isBusy;
@@ -721,7 +772,7 @@ function QueueView(ctx, props) {
         item.append(check);
       }
       item.append(element("span", "oqm-index", String(i + 1).padStart(3, "0")));
-      item.append(element("span", "oqm-content", `${summary(asMessage(row), 600)}\n${row.type} · ${row.delivery ?? ""}`));
+      item.append(element("span", "oqm-content", `${summary(asMessage(row), 600)}\n${row.type} · ${row.delivery ?? ""}${isCancelableUserPrompt(row)?"":" · "+t("nativeProtected")}`));
       nativeList.append(item);
     });
   });
@@ -741,11 +792,14 @@ function QueueView(ctx, props) {
     const ref = scopeRef();
     token++;
     setSelected([]); setPendingSelected([]); setNative([]); setPage(0); setStatus(""); setLoading(false);
+    setNativeReady(false);setNativeError(false);setNativeCheckedAt(0);setNativeSearch("");setNativePage(0);nativeSearchBox.value="";
     finishDrag();
     if (ref?.connected) void refreshInbox(ref);
   });
-  const timer = setInterval(() => { if (!busy() && section() === "native") void refreshInbox(); }, 6000);
-  onCleanup(() => { disposed = true; clearInterval(timer); token++; scopeEpoch++; inboxController?.abort(); inboxController = undefined; finishDrag(); });
+  const timer = setInterval(() => { if (!document.hidden && !busy() && section() === "native") void refreshInbox(); }, 6000);
+  const onVisibility=()=>{if(!document.hidden&&!busy()&&section()==="native")void refreshInbox();};
+  document.addEventListener("visibilitychange",onVisibility);
+  onCleanup(() => { disposed = true; clearInterval(timer); document.removeEventListener("visibilitychange",onVisibility); token++; scopeEpoch++; inboxController?.abort(); inboxController = undefined; finishDrag(); });
   return root;
 }
 

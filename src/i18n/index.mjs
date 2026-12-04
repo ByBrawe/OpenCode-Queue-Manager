@@ -31,6 +31,11 @@ export const REQUIRED_KEYS = Object.freeze([...UI_KEYS, ...DETAIL_KEYS]);
 const fallback = {
   en: {
     "title": "Queue Manager",
+    "nativeUnavailable": "Native queue unavailable. Any displayed items are from the last successful read; refresh before cancelling.",
+    "nativeUnknown": "Native queue not yet confirmed.",
+    "nativeUpdated": "Last confirmed: {time}",
+    "nativeProtected": "Host-managed / not cancelable",
+    "nativeMatches": "{shown} / {total} pending · {selected} selected",
     "error.title": "Queue Manager error",
     "error.prefix": "Error",
     "error.countEmpty": "Repeat count cannot be blank.",
@@ -57,6 +62,11 @@ const fallback = {
   },
   tr: {
     "title": "Queue Manager",
+    "nativeUnavailable": "Native kuyruk alınamadı. Görünen kayıtlar son başarılı sorguya ait; iptal etmeden önce yenile.",
+    "nativeUnknown": "Native kuyruk henüz doğrulanmadı.",
+    "nativeUpdated": "Son doğrulama: {time}",
+    "nativeProtected": "Host yönetiminde / iptal edilemez",
+    "nativeMatches": "{shown} / {total} bekleyen · {selected} seçili",
     "error.title": "Queue Manager hatası",
     "error.prefix": "Hata",
     "error.countEmpty": "Tekrar sayısı boş olamaz.",

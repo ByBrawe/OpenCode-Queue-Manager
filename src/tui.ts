@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   MAX_BATCH,
+  assertNativeInbox,
   deleteAt,
   editAt,
   reserveQueueMessage,
@@ -62,6 +63,12 @@ export default Plugin.define({
         }
         state.sessions[id] = list;
       });
+    }
+
+    async function listNative(id: string) {
+      const rows = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+      assertNativeInbox(rows,id);
+      return rows;
     }
 
     async function choose(title: string, options: MenuOption[]): Promise<string | undefined> {
@@ -294,7 +301,7 @@ export default Plugin.define({
     async function nativeInbox(id: string) {
       for (;;) {
         if (sessionID() !== id) return;
-        const all = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+        const all = await listNative(id);
         if (!all.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No pending items." });
         const selection = await choose(`OpenCode native inbox (${all.length})`, [
           ...all.map((item, index) => ({
@@ -324,7 +331,7 @@ export default Plugin.define({
         if (confirmed) {
           try {
             if (sessionID() !== id) return;
-            const live = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+            const live = await listNative(id);
             if (sessionID() !== id) return;
             if (!live.some((row) => row.id === item.id && isCancelableUserPrompt(row))) continue;
             await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
@@ -337,7 +344,7 @@ export default Plugin.define({
     }
 
     async function clearNativeUserPrompts(id: string) {
-      const all = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+      const all = await listNative(id);
       const pending = all.filter(isCancelableUserPrompt);
       if (!pending.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No queued user prompts to cancel." });
       const ok = await ctx.ui.dialog.confirm({
@@ -349,7 +356,7 @@ export default Plugin.define({
       let done = 0;
       try {
         if (sessionID() !== id) return;
-        const live = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+        const live = await listNative(id);
         const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
         for (const item of pending) {
           if (sessionID() !== id) break;
@@ -377,7 +384,7 @@ export default Plugin.define({
           const draftCount = entries(id).length;
           let pendingCount: number | string = "?";
           try {
-            pendingCount = (await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) })).length;
+            pendingCount = (await listNative(id)).length;
           } catch {
             // Local drafts remain usable if the native inbox is temporarily unavailable.
           }
