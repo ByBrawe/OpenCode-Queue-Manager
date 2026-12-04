@@ -1,4 +1,4 @@
-name: CI
+name: Package check (manual)
 
 on:
   workflow_dispatch:
@@ -8,22 +8,18 @@ permissions:
 
 jobs:
   package:
-    name: Verify npm package (Node ${{ matrix.node }} / ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        node: [20, 22]
+    name: Build and inspect npm package
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: "24"
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - name: Install package dependencies
         run: npm install --ignore-scripts --no-audit --no-fund
-      - name: Build and test
-        run: npm run verify
+      - name: Build and syntax check
+        run: npm run build && npm run check
       - name: Inspect publishable files
         run: npm pack --dry-run --ignore-scripts

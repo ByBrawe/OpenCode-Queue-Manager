@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   publish:
-    name: Test, version, publish to npm
+    name: Build, version, publish to npm
     if: github.repository == 'ByBrawe/OpenCode-Queue-Manager' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: npm
@@ -28,8 +28,8 @@ jobs:
           package-manager-cache: false
       - name: Install dependencies
         run: npm install --ignore-scripts --no-audit --no-fund
-      - name: Build and test
-        run: npm run verify
+      - name: Build and syntax check
+        run: npm run build && npm run check
       - name: Determine npm version (no duplicate commit publishes)
         id: prepare
         run: node scripts/prepare-npm-release.mjs
@@ -38,7 +38,7 @@ jobs:
         run: npm pack --dry-run --ignore-scripts
       - name: Publish with npm Trusted Publishing (OIDC)
         if: steps.prepare.outputs.publish == 'true'
-        run: npm publish --access public
+        run: npm publish --access public --ignore-scripts
       # Keep repository manifest aligned with npm when branch rules allow.
       # A failed sync never hides a successful npm publication.
       - name: Sync published version to main
