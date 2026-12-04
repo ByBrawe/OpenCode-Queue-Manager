@@ -148,7 +148,7 @@ npm pack --dry-run
 node bin/opencode-queue-manager.mjs doctor
 ```
 
-The `prepack` hook builds and tests the bundle. The npm package contains the two OpenCode plugin entries and the standalone installer binary. Read [CONTRIBUTING](CONTRIBUTING.md) and [platform adapters](docs/en/platform-adapters.md) before contributing.
+The `prepack` hook builds and performs a syntax check of the bundle. The npm package contains the two OpenCode plugin entries and the standalone installer binary. Read [CONTRIBUTING](CONTRIBUTING.md) and [platform adapters](docs/en/platform-adapters.md) before contributing.
 
 **npm publishing is manual.** A maintainer may explicitly dispatch the [release workflow](.github/workflows/publish-npm.yml) on `main`. Pushes and pull requests do not trigger CI or publication. OIDC release configuration is unchanged. See [release details](docs/en/releasing.md).
 
@@ -246,3 +246,5 @@ Batch sending (unreleased): choose all drafts or the first 25/50/100/200 in eith
 Native request deadlines (unreleased): both interfaces bound the caller's wait for list, lookup, prompt and cancellation operations even if a client ignores abort. A timed-out mutation remains uncertain and is never automatically retried. Successful cancellation HTTP responses are acknowledgements, not proof an item was removed (the host can no-op if already delivered). The TUI treats pending-display refresh separately from the confirmed operation. Desktop honors Stop before retrying an absent admission and rejects malformed user entries as cancellation targets.
 
 Terminal queue browsing (unreleased): TUI draft and native inbox lists show 50 records per page, allow text/ID search, refresh and read-only message previews. Protected native entries remain inspectable but cannot be cancelled. Filtering preserves the original draft index and the exact confirmed draft snapshot. Both interfaces limit text imports to 4 MiB in addition to the existing line-count limit; TUI reads only bounded data from regular files. Menu-operation errors return to the manager when the session remains selected.
+
+Installer safeguards (unreleased): config-mode install preserves existing enabled Queue Manager package pins and options, or re-enables the existing disabled entry. Uninstall removes only this plugin's registrations. Duplicate root `plugins` arrays and ambiguous enabled entries are rejected rather than silently overwritten. Config writes detect intervening edits before replacement and create a private backup of the exact edited snapshot; this is a best-effort external-change check, not an atomic transaction with other configuration editors. `doctor` separately reports disabled config registrations.

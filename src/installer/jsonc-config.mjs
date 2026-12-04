@@ -1,4 +1,4 @@
-import { readFile, mkdir, copyFile, chmod, writeFile, rename, rm } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, rename, rm, lstat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -101,6 +101,7 @@ function findRoot(s) {
             }
           }
           if (nested !== 0) throw new Error('Unterminated plugins array');
+          if (property) throw new Error('Duplicate root plugins settings; choose the intended array before using the installer');
           property = { start, end: j + 1 };
         }
       }
@@ -112,9 +113,19 @@ function findRoot(s) {
   return { rootStart, rootEnd, property };
 }
 
+function managedTarget(item) {
+  return typeof item === 'string' ? item : item?.package;
+}
 export function isManagedEntry(item) {
-  const target = typeof item === 'string' ? item : item?.package;
+  const target = managedTarget(item);
   return typeof target === 'string' && [PACKAGE, `-${PACKAGE}`].some((id) => target === id || target.startsWith(`${id}@`));
+}
+export function isEnabledManagedEntry(item) {
+  return isManagedEntry(item) && !managedTarget(item).startsWith('-');
+}
+function enableManagedEntry(item) {
+  const target = managedTarget(item);
+  return typeof item === 'string' ? target.slice(1) : { ...item, package: target.slice(1) };
 }
 
 /** Return new config text with unrelated properties/comments untouched. */
@@ -123,11 +134,22 @@ export function planConfigChange(source, action) {
   const original = source.trim() ? source : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
   const data = parseConfig(original);
   const before = data.plugins ?? [];
-  const kept = before.filter((p) => !isManagedEntry(p));
-  const next = action === 'install' ? [...kept, PACKAGE] : kept;
-  if (JSON.stringify(before) === JSON.stringify(next)) return { changed: false, content: original, entries: next };
   const clean = stripJsonc(original);
   const { rootStart, rootEnd, property } = findRoot(clean);
+  // Preserve an existing enabled registration (including a pin and options).
+  // Re-enable a disabled registration rather than replacing its configuration.
+  const active = before.filter(isEnabledManagedEntry);
+  if (action === 'install' && active.length > 1) {
+    throw new Error('Multiple enabled Queue Manager entries; resolve them manually to preserve plugin options');
+  }
+  const first = before.findIndex(isManagedEntry);
+  const chosen = active[0] ?? (first >= 0 ? enableManagedEntry(before[first]) : PACKAGE);
+  const next = action === 'uninstall'
+    ? before.filter(p => !isManagedEntry(p))
+    : first < 0
+      ? [...before, chosen]
+      : before.flatMap((p,i) => i === first ? [chosen] : isManagedEntry(p) ? [] : [p]);
+  if (JSON.stringify(before) === JSON.stringify(next)) return { changed: false, content: original, entries: next };
   let content;
   if (property) {
     const line = original.slice(0, property.start).split(/\r?\n/).pop() || '';
@@ -143,7 +165,10 @@ export function planConfigChange(source, action) {
     const prefix = hasPrior && !endsInComma ? ',' : '';
     content = original.slice(0, rootEnd) + `${prefix}\n  "plugins": ["${PACKAGE}"]\n` + original.slice(rootEnd);
   }
-  parseConfig(content); // Fail closed before writing any file.
+  const verified = parseConfig(content); // Fail closed before writing any file.
+  if (JSON.stringify(verified) !== JSON.stringify({ ...data, plugins: next })) {
+    throw new Error('Config edit would change unexpected settings; no file was written');
+  }
   return { changed: true, content, entries: next };
 }
 
@@ -177,7 +202,11 @@ function stripJsoncCommentsOnly(text) {
 export async function changeConfigFile({ configPath = defaultConfigPath(), action, dryRun = false } = {}) {
   let original = '';
   let exists = true;
-  try { original = await readFile(configPath, 'utf8'); }
+  try {
+    const info = await lstat(configPath);
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error('Config is not a regular file; edit the real file explicitly');
+    original = await readFile(configPath, 'utf8');
+  }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
     exists = false;
@@ -187,14 +216,29 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
   if (!plan.changed || dryRun) return { changed: plan.changed, dryRun, configPath, method: 'config' };
   await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
   let backup;
+  // Detect external edits before replacing the config; the backup is the
+  // exact snapshot used to compute the change, not a later version of it.
+  const assertUnchanged = async () => {
+    try {
+      const info = await lstat(configPath);
+      if (!exists || !info.isFile() || info.isSymbolicLink() ||
+          await readFile(configPath, 'utf8') !== original) {
+        throw new Error('OpenCode config changed during this operation; retry after reviewing it');
+      }
+    } catch (error) {
+      if (error.code === 'ENOENT' && !exists) return;
+      throw error;
+    }
+  };
+  await assertUnchanged();
   if (exists) {
-    backup = `${configPath}.bak.${new Date().toISOString().replace(/[:.]/g, '-')}`;
-    await copyFile(configPath, backup);
-    await chmod(backup, 0o600);
+    backup = `${configPath}.bak.${new Date().toISOString().replace(/[:.]/g, '-') }.${randomUUID()}`;
+    await writeFile(backup, original, { mode: 0o600, flag: 'wx' });
   }
   const tmp = join(dirname(configPath), `.opencode-queue-manager-${randomUUID()}.tmp`);
   try {
     await writeFile(tmp, plan.content, { mode: 0o600, flag: 'wx' });
+    await assertUnchanged();
     await rename(tmp, configPath);
   } catch (error) {
     await rm(tmp, { force: true }).catch(() => {});

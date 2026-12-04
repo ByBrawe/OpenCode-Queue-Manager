@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { defaultConfigPath, changeConfigFile, PACKAGE, parseConfig, isManagedEntry } from './jsonc-config.mjs';
+import { defaultConfigPath, changeConfigFile, PACKAGE, parseConfig, isEnabledManagedEntry, isManagedEntry } from './jsonc-config.mjs';
 import { platforms, findPlatform } from '../platforms/registry.mjs';
 import { readFile } from 'node:fs/promises';
 
@@ -54,7 +54,11 @@ export function parseArgs(argv) {
     command = arg;
   }
   if (!['auto', 'cli', 'config'].includes(options.method)) throw new Error('Invalid method. Use auto, cli, or config');
-  if (options.config && options.method === 'auto') options.method = 'config';
+  if (options.config !== undefined) {
+    if (!options.config.trim()) throw new Error('Config path cannot be blank');
+    if (options.method === 'cli') throw new Error('--config cannot be combined with --method cli');
+    options.method = 'config';
+  }
   if (!findPlatform(options.platform)?.supported) throw new Error(`Unsupported host platform: ${options.platform}`);
   if (!['help','install','uninstall','update','doctor','platforms','install-opencode','uninstall-opencode'].includes(command || 'help')) {
     throw new Error(`Unknown command: ${command}`);
@@ -111,10 +115,13 @@ export async function execute(argv, deps = {}) {
   const cliV2 = cliFound && parseOpenCodeMajor(versionText) >= 2;
   if (command === 'doctor') {
     let configConfigured = false;
+    let configDisabled = false;
     let configError;
     try {
       const raw = await read(configPath, 'utf8');
-      configConfigured = (parseConfig(raw).plugins || []).some(isManagedEntry);
+      const entries = parseConfig(raw).plugins || [];
+      configConfigured = entries.some(isEnabledManagedEntry);
+      configDisabled = !configConfigured && entries.some(isManagedEntry);
     } catch (error) {
       if (error.code !== 'ENOENT') configError = error.message;
     }
@@ -136,6 +143,7 @@ export async function execute(argv, deps = {}) {
       configPath,
       configured,
       configConfigured,
+      configDisabled,
       cliConfigured,
       configError,
       nextStep: configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
