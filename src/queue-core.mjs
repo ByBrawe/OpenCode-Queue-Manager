@@ -203,13 +203,22 @@ export function snapshotCancelablePrompts(items) {
   return snapshots;
 }
 
-/** Sequential cancellation, refreshing the native snapshot every 20 targets
- * or five seconds. Never adopt newly queued items or retry a failed mutation.
- * The final host-side race between list and cancel remains unavoidable.
+// A local guard may withdraw a cancellation before its native invocation.
+export const CANCEL_NOT_STARTED = Symbol("queue-manager-cancel-not-started");
+
+/** Sequential cancellation. Each actual mutation needs its own freshly
+ * validated native read. Cached mismatches may only skip a target, never
+ * authorize a cancellation. No retry of an uncertain mutation.
  */
 export async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldContinue=()=>true, onProgress=()=>{}}) {
   const progress={processed:0,acknowledged:0,skipped:0,total:items.length};
-  let live=new Map(),checkedAt=0;
+  let live=new Map(),checkedAt=0,refreshed=false;
+  const refresh=async()=>{
+    const rows=assertNativeInbox(await list(),sessionID);
+    live=new Map(rows.filter(isCancelableUserPrompt).map(row=>[row.id,row]));
+    checkedAt=Date.now();
+    refreshed=true;
+  };
   const ids=new Set();
   for (const item of items) {
     if (!isCancelableUserPrompt(item) || item.sessionID!==sessionID ||
@@ -218,16 +227,22 @@ export async function cancelConfirmedPrompts({items, sessionID, list, cancel, sh
   }
   for (const item of items) {
     if (!shouldContinue()) break;
-    if (progress.processed%20===0 || Date.now()-checkedAt>=5000 || Date.now()<checkedAt) {
-      const rows=assertNativeInbox(await list(),sessionID);
-      if (!shouldContinue()) break;
-      live=new Map(rows.filter(isCancelableUserPrompt).map(row=>[row.id,row]));
-      checkedAt=Date.now();
+    let readForThisTarget=false;
+    if (!refreshed || progress.processed%20===0 || Date.now()-checkedAt>=5000 || Date.now()<checkedAt) {
+      await refresh();
+      readForThisTarget=true;
     }
+    if (!shouldContinue()) break;
     if (sameCancelablePrompt(item,live.get(item.id))) {
+      if (!readForThisTarget) await refresh();
       if (!shouldContinue()) break;
-      assertNativeMutationResponse(await cancel(item));
-      progress.acknowledged++;
+      if (sameCancelablePrompt(item,live.get(item.id))) {
+        const response=await cancel(item);
+        if (response===CANCEL_NOT_STARTED) break;
+        assertNativeMutationResponse(response);
+        progress.acknowledged++;
+        live.delete(item.id);
+      } else progress.skipped++;
     } else progress.skipped++;
     progress.processed++;
     onProgress({...progress});

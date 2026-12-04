@@ -209,13 +209,22 @@ function snapshotCancelablePrompts(items) {
   return snapshots;
 }
 
-/** Sequential cancellation, refreshing the native snapshot every 20 targets
- * or five seconds. Never adopt newly queued items or retry a failed mutation.
- * The final host-side race between list and cancel remains unavoidable.
+// A local guard may withdraw a cancellation before its native invocation.
+const CANCEL_NOT_STARTED = Symbol("queue-manager-cancel-not-started");
+
+/** Sequential cancellation. Each actual mutation needs its own freshly
+ * validated native read. Cached mismatches may only skip a target, never
+ * authorize a cancellation. No retry of an uncertain mutation.
  */
 async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldContinue=()=>true, onProgress=()=>{}}) {
   const progress={processed:0,acknowledged:0,skipped:0,total:items.length};
-  let live=new Map(),checkedAt=0;
+  let live=new Map(),checkedAt=0,refreshed=false;
+  const refresh=async()=>{
+    const rows=assertNativeInbox(await list(),sessionID);
+    live=new Map(rows.filter(isCancelableUserPrompt).map(row=>[row.id,row]));
+    checkedAt=Date.now();
+    refreshed=true;
+  };
   const ids=new Set();
   for (const item of items) {
     if (!isCancelableUserPrompt(item) || item.sessionID!==sessionID ||
@@ -224,16 +233,22 @@ async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldCon
   }
   for (const item of items) {
     if (!shouldContinue()) break;
-    if (progress.processed%20===0 || Date.now()-checkedAt>=5000 || Date.now()<checkedAt) {
-      const rows=assertNativeInbox(await list(),sessionID);
-      if (!shouldContinue()) break;
-      live=new Map(rows.filter(isCancelableUserPrompt).map(row=>[row.id,row]));
-      checkedAt=Date.now();
+    let readForThisTarget=false;
+    if (!refreshed || progress.processed%20===0 || Date.now()-checkedAt>=5000 || Date.now()<checkedAt) {
+      await refresh();
+      readForThisTarget=true;
     }
+    if (!shouldContinue()) break;
     if (sameCancelablePrompt(item,live.get(item.id))) {
+      if (!readForThisTarget) await refresh();
       if (!shouldContinue()) break;
-      assertNativeMutationResponse(await cancel(item));
-      progress.acknowledged++;
+      if (sameCancelablePrompt(item,live.get(item.id))) {
+        const response=await cancel(item);
+        if (response===CANCEL_NOT_STARTED) break;
+        assertNativeMutationResponse(response);
+        progress.acknowledged++;
+        live.delete(item.id);
+      } else progress.skipped++;
     } else progress.skipped++;
     progress.processed++;
     onProgress({...progress});
@@ -324,7 +339,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     throw error;
   }
 }
-return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1760,7 +1775,7 @@ const fallback = {
     "cancelRequested": "{count} cancellation requests acknowledged. Items may already have been delivered; refresh to inspect the queue.",
     "cancelPartial": "{count} cancellation requests acknowledged before an uncertain result.",
     "cancelSummary": "{count} cancellation requests acknowledged; {skipped} changed or absent; {remaining} not processed. Refresh to inspect the native queue.",
-    "cancelProgress": "{sent} / {total} inspected; {count} cancellation requests acknowledged.",
+    "cancelProgress": "{sent} / {total} inspected; {count} acknowledged; {skipped} skipped; {remaining} remaining.",
     "stopCancelling": "Stop after current request",
     "stoppingCancel": "Stopping after the current cancellation request…",
     "sendLimit": "Messages per send",
@@ -1813,7 +1828,7 @@ const fallback = {
     "cancelRequested": "{count} iptal isteği yanıtlandı. Mesajlar çalışmaya geçmiş olabilir; güncel kuyruğu incele.",
     "cancelPartial": "Belirsiz sonuçtan önce {count} iptal isteği yanıtlandı.",
     "cancelSummary": "{count} iptal isteği yanıtlandı; {skipped} değişmiş veya bulunamadı; {remaining} işlenmedi. Native kuyruğu yenileyip incele.",
-    "cancelProgress": "{sent} / {total} incelendi; {count} iptal isteği yanıtlandı.",
+    "cancelProgress": "{sent} / {total} incelendi; {count} yanıtlandı; {skipped} atlandı; {remaining} kaldı.",
     "stopCancelling": "Mevcut istekten sonra dur",
     "stoppingCancel": "Mevcut iptal isteğinden sonra durduruluyor…",
     "sendLimit": "Bir gönderimdeki mesaj sayısı",
@@ -1912,7 +1927,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2335,9 +2350,11 @@ function QueueView(ctx, props) {
         if(!found){
           if(stopSending())break;
           const accepted=await nativeRequest(20000,signal=>{
+            if(stopSending())return CANCEL_NOT_STARTED;
             if(!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
             return ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal});
           },ref);
+          if(accepted===CANCEL_NOT_STARTED)break;
           if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
         }
         confirmed += 1;
@@ -2502,15 +2519,18 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-      setPublishProgress({kind:"cancel",sent:0,total:items.length,acknowledged:0});
+      setPublishProgress({kind:"cancel",sent:0,total:items.length,acknowledged:0,skipped:0});
       const outcome=await cancelConfirmedPrompts({
         items,sessionID:ref.id,
         list:()=>nativeRequest(10000,signal=>ref.client.session.inbox.list({sessionID:ref.id},{signal}),ref),
-        cancel:item=>nativeRequest(20000,signal=>ref.client.session.inbox.cancel({sessionID:ref.id,inboxID:item.id},{signal}),ref),
+        cancel:item=>nativeRequest(20000,signal=>{
+          if(stopSending())return CANCEL_NOT_STARTED;
+          return ref.client.session.inbox.cancel({sessionID:ref.id,inboxID:item.id},{signal});
+        },ref),
         shouldContinue:()=>sameSession(ref)&&!stopSending(),
         onProgress:progress=>{
           removed=progress.acknowledged;
-          if(sameSession(ref))setPublishProgress({kind:"cancel",sent:progress.processed,total:progress.total,acknowledged:removed});
+          if(sameSession(ref))setPublishProgress({kind:"cancel",sent:progress.processed,total:progress.total,acknowledged:removed,skipped:progress.skipped});
         }
       });
       if (sameSession(ref)) notice(t("cancelSummary",{count:outcome.acknowledged,skipped:outcome.skipped,remaining:outcome.total-outcome.processed}));
@@ -2677,7 +2697,7 @@ function QueueView(ctx, props) {
     if(progress){
       sendingBar.max=progress.total;sendingBar.value=progress.sent;
       const canceling=progress.kind==="cancel";
-      const progressText=t(canceling?"cancelProgress":"sendingProgress",{sent:progress.sent,total:progress.total,count:progress.acknowledged??0});
+      const progressText=t(canceling?"cancelProgress":"sendingProgress",{sent:progress.sent,total:progress.total,count:progress.acknowledged??0,skipped:progress.skipped??0,remaining:progress.total-progress.sent});
       stopButton.textContent=t(canceling?"stopCancelling":"stopSending");
       sendingBar.setAttribute("aria-label",progressText);
       sendingLabel.textContent=stopping?t(canceling?"stoppingCancel":"stoppingSend"):progressText;
