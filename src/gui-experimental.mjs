@@ -328,6 +328,7 @@ function QueueView(ctx, props) {
     if (!store.ready()) return;
     const rows = [...(store.value?.items ?? [])];
     if (!rows.length) return;
+    const initialAdmissionID=store.value?.admission?.id;
     const selectedLimit=sendLimit.value;
     const limit=selectedLimit==="all"?rows.length:Math.min(rows.length,Number(selectedLimit));
     if(!Number.isSafeInteger(limit)||limit<1)return;
@@ -350,6 +351,8 @@ function QueueView(ctx, props) {
 
         let receipt, retrying=false;
         mutateDrafts(ref, store, currentRows, draft => {
+          // Reject another sender's receipt created after this batch was confirmed.
+          if(draft.admission?.id!==(sent===0?initialAdmissionID:undefined))throw new Error(t("error.draftsChanged"));
           retrying=!!draft.admission;
           receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
           draft.admission = receipt;
@@ -373,6 +376,7 @@ function QueueView(ctx, props) {
         }
         if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
+          if(stopSending())break;
           const accepted=await nativeRequest(20000,signal=>ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal}));
           if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
         }

@@ -296,6 +296,7 @@ export default Plugin.define({
       const snapshot = entries(id);
       if (!snapshot.length) return;
       const previous = drafts.admissions?.[id];
+      const previousID = previous?.id;
       const choice=await choose("Messages in this batch",[{title:`All ${snapshot.length} drafts`,value:"all"},...[25,50,100,200].filter(n=>n<snapshot.length).map(n=>({title:`First ${n} drafts`,value:String(n)}))]);
       if(!choice||sessionID()!==id)return;
       const limit=choice==="all"?snapshot.length:Number(choice);
@@ -317,8 +318,11 @@ export default Plugin.define({
           let receipt: Admission | undefined;
           let retrying = false;
           await updateDrafts(state=>{
+            if(sessionID()!==id) throw new Error("Session changed; publish stopped.");
             if(!same(state.sessions[id]??[])) throw new Error("Drafts changed.");
             const admissions=state.admissions??(state.admissions={});
+            // Do not adopt a receipt created by another sender after confirmation.
+            if(admissions[id]?.id!==(accepted===0?previousID:undefined)) throw new Error("Admission reservation changed; reopen the queue.");
             retrying=!!admissions[id];
             receipt=reserveQueueMessage(admissions[id],id,expected[0]);
             admissions[id]=receipt;
@@ -344,6 +348,7 @@ export default Plugin.define({
           accepted++;
           if(sessionID()!==id)throw new Error("Session changed after admission. The receipt is retained for review.");
           await updateDrafts(state=>{
+            if(sessionID()!==id) throw new Error("Session changed after admission. The receipt is retained for review.");
             if(state.admissions?.[id]?.id!==reserved.id || !same(state.sessions[id]??[])) throw new Error("Drafts changed after admission.");
             state.sessions[id] = expected.slice(1);
             delete state.admissions[id];
@@ -370,6 +375,7 @@ export default Plugin.define({
       });
       if(!ok||sessionID()!==id)return;
       await updateDrafts(state=>{
+        if(sessionID()!==id) throw new Error("Session changed; receipt was retained.");
         const current=state.sessions[id]??[];
         if(state.admissions?.[id]?.id!==receipt.id||current.length!==rows.length||current.some((value,index)=>value!==rows[index]))throw new Error("Drafts changed.");
         if(matched) state.sessions[id]=current.slice(1);
@@ -432,7 +438,9 @@ export default Plugin.define({
     }
 
     async function clearNativeUserPrompts(id: string) {
+      if(sessionID()!==id)return;
       const all = await listNative(id);
+      if(sessionID()!==id)return;
       const pending = all.filter(isCancelableUserPrompt);
       if (!pending.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No queued user prompts to cancel." });
       const ok = await ctx.ui.dialog.confirm({
