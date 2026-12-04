@@ -21,6 +21,8 @@ import {
   findQueueAdmission,
   isCancelableUserPrompt,
   sameCancelablePrompt,
+  snapshotCancelablePrompts,
+  cancelConfirmedPrompts,
   moveAt,
   normalizeCount,
   parseMessageLines,
@@ -457,6 +459,8 @@ export default Plugin.define({
           continue;
         }
         if (decision !== "cancel" || !isCancelableUserPrompt(item)) continue;
+        const expected=snapshotCancelablePrompts([item])[0];
+        if (!expected) continue;
         const confirmed = await ctx.ui.dialog.confirm({
           title: "Cancel pending item?",
           message: item.id+"\n"+summarize(preview(item),200)+"\nThis cannot stop a message already being executed; only still-pending items can be cancelled.",
@@ -467,7 +471,7 @@ export default Plugin.define({
             if (sessionID() !== id) return;
             const live = await listNative(id);
             if (sessionID() !== id) return;
-            if (!live.some((row) => sameCancelablePrompt(item,row))) continue;
+            if (!live.some((row) => sameCancelablePrompt(expected,row))) continue;
             assertNativeMutationResponse(await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }),id));
             await syncPending(id);
           } catch (error) {
@@ -481,7 +485,7 @@ export default Plugin.define({
       if(sessionID()!==id)return;
       const all = await listNative(id);
       if(sessionID()!==id)return;
-      const pending = all.filter(isCancelableUserPrompt);
+      const pending = snapshotCancelablePrompts(all);
       if (!pending.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No queued user prompts to cancel." });
       const ok = await ctx.ui.dialog.confirm({
         title: "Cancel ALL native queued user prompts?",
@@ -492,19 +496,20 @@ export default Plugin.define({
       let done = 0;
       try {
         if (sessionID() !== id) return;
-        const live = await listNative(id);
-        const cancelable = new Map(live.filter(isCancelableUserPrompt).map(item=>[item.id,item]));
-        for (const item of pending) {
-          if (sessionID() !== id) break;
-          if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
-          assertNativeMutationResponse(await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }),id));
-          done += 1;
-        }
+        const outcome=await cancelConfirmedPrompts({
+          items:pending,sessionID:id,
+          list:()=>listNative(id),
+          cancel:(item:typeof pending[number])=>nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({sessionID:id,inboxID:item.id},{signal}),id),
+          shouldContinue:()=>sessionID()===id,
+          onProgress:(progress:{acknowledged:number})=>{done=progress.acknowledged;}
+        });
         await syncPending(id);
-        message("Cancellation acknowledged", `${done} cancellation requests acknowledged. Items may already have been delivered; inspect the queue.`);
+        if(sessionID()===id)message("Cancellation acknowledged", `${outcome.acknowledged} requests acknowledged; ${outcome.skipped} changed/absent; ${outcome.total-outcome.processed} not processed. Inspect the native queue.`);
       } catch (error) {
-        message("Partial clear", `${done} cancellation requests acknowledged before an uncertain result.`);
-        await reportError(error);
+        if(sessionID()===id){
+          message("Partial clear", `${done} cancellation requests acknowledged before an uncertain result.`);
+          await reportError(error);
+        }
       }
     }
 

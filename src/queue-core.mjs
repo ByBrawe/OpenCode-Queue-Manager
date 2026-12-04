@@ -190,6 +190,51 @@ export function sameCancelablePrompt(expected, live) {
   catch { return false; }
 }
 
+/** Capture the confirmed payload rather than a mutable client/store reference. */
+export function snapshotCancelablePrompts(items) {
+  const snapshots=[];
+  for (const item of items) {
+    if (!isCancelableUserPrompt(item)) continue;
+    try {
+      const snapshot=JSON.parse(JSON.stringify({id:item.id,sessionID:item.sessionID,type:item.type,delivery:item.delivery,payload:item.payload}));
+      if (sameCancelablePrompt(snapshot,item)) snapshots.push(snapshot);
+    } catch { /* Unserializable work is not a safe cancellation target. */ }
+  }
+  return snapshots;
+}
+
+/** Sequential cancellation, refreshing the native snapshot every 20 targets
+ * or five seconds. Never adopt newly queued items or retry a failed mutation.
+ * The final host-side race between list and cancel remains unavoidable.
+ */
+export async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldContinue=()=>true, onProgress=()=>{}}) {
+  const progress={processed:0,acknowledged:0,skipped:0,total:items.length};
+  let live=new Map(),checkedAt=0;
+  const ids=new Set();
+  for (const item of items) {
+    if (!isCancelableUserPrompt(item) || item.sessionID!==sessionID ||
+        typeof item.id!=="string" || !item.id || ids.has(item.id)) throw new Error("Invalid confirmed cancellation selection.");
+    ids.add(item.id);
+  }
+  for (const item of items) {
+    if (!shouldContinue()) break;
+    if (progress.processed%20===0 || Date.now()-checkedAt>=5000 || Date.now()<checkedAt) {
+      const rows=assertNativeInbox(await list(),sessionID);
+      if (!shouldContinue()) break;
+      live=new Map(rows.filter(isCancelableUserPrompt).map(row=>[row.id,row]));
+      checkedAt=Date.now();
+    }
+    if (sameCancelablePrompt(item,live.get(item.id))) {
+      if (!shouldContinue()) break;
+      assertNativeMutationResponse(await cancel(item));
+      progress.acknowledged++;
+    } else progress.skipped++;
+    progress.processed++;
+    onProgress({...progress});
+  }
+  return {...progress,stopped:progress.processed<progress.total};
+}
+
 /** A first-admission receipt. OpenCode 2.4.4 reconciles an identical message ID
  * with an existing pending or delivered user message. Never reuse it for
  * a different draft or silently retry without explicit user action.

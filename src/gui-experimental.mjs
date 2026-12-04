@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -587,9 +587,9 @@ function QueueView(ctx, props) {
     const ref = scopeRef();
     if (!ref?.connected || !sameSession(ref)) return;
     const selectedSet = new Set(pendingSelected());
-    const items = native().filter((item) => isCancelableUserPrompt(item) && (all || selectedSet.has(item.id)));
+    const items = snapshotCancelablePrompts(native().filter(item=>all||selectedSet.has(item.id)));
     if (!items.length) return;
-    setBusy(true);
+    setStopSending(false);setBusy(true);
     let removed = 0;
     try {
       const ok = await ctx.dialogs.confirm({
@@ -599,17 +599,20 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-      const live = assertNativeInbox(await nativeRequest(10000,signal=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal }),ref),ref.id);
-      const cancelable = new Map(live.filter(isCancelableUserPrompt).map(item=>[item.id,item]));
-      for (const item of items) {
-        if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
-        if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
-        assertNativeMutationResponse(await nativeRequest(20000,signal=>ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal }),ref));
-        removed++;
-      }
-      if (sameSession(ref)) notice(t("cancelRequested",{count:removed}));
+      setPublishProgress({kind:"cancel",sent:0,total:items.length,acknowledged:0});
+      const outcome=await cancelConfirmedPrompts({
+        items,sessionID:ref.id,
+        list:()=>nativeRequest(10000,signal=>ref.client.session.inbox.list({sessionID:ref.id},{signal}),ref),
+        cancel:item=>nativeRequest(20000,signal=>ref.client.session.inbox.cancel({sessionID:ref.id,inboxID:item.id},{signal}),ref),
+        shouldContinue:()=>sameSession(ref)&&!stopSending(),
+        onProgress:progress=>{
+          removed=progress.acknowledged;
+          if(sameSession(ref))setPublishProgress({kind:"cancel",sent:progress.processed,total:progress.total,acknowledged:removed});
+        }
+      });
+      if (sameSession(ref)) notice(t("cancelSummary",{count:outcome.acknowledged,skipped:outcome.skipped,remaining:outcome.total-outcome.processed}));
     } catch (err) { if (sameSession(ref)) error(new Error(t("cancelPartial",{count:removed})+" "+errorMessage(err))); }
-    finally { setBusy(false); if (sameSession(ref)) { setPendingSelected([]); await refreshInbox(ref,true); } }
+    finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (sameSession(ref)) { setPendingSelected([]); await refreshInbox(ref,true); } }
   }
 
   const root = element("div", "oqm-root");
@@ -770,8 +773,11 @@ function QueueView(ctx, props) {
     stopButton.disabled=!progress||stopping;
     if(progress){
       sendingBar.max=progress.total;sendingBar.value=progress.sent;
-      sendingBar.setAttribute("aria-label",t("sendingProgress",{sent:progress.sent,total:progress.total}));
-      sendingLabel.textContent=stopping?t("stoppingSend"):t("sendingProgress",{sent:progress.sent,total:progress.total});
+      const canceling=progress.kind==="cancel";
+      const progressText=t(canceling?"cancelProgress":"sendingProgress",{sent:progress.sent,total:progress.total,count:progress.acknowledged??0});
+      stopButton.textContent=t(canceling?"stopCancelling":"stopSending");
+      sendingBar.setAttribute("aria-label",progressText);
+      sendingLabel.textContent=stopping?t(canceling?"stoppingCancel":"stoppingSend"):progressText;
     }
   });
 
