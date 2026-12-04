@@ -10,6 +10,7 @@ const __oqmCore = (() => {
  */
 const MAX_BATCH = 500;
 const MAX_FILE_LINES = 1000;
+const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 
 function normalizeCount(value, max = MAX_BATCH) {
   const n = Number(value);
@@ -26,7 +27,11 @@ function repeatMessage(text, count) {
 }
 
 function parseMessageLines(content, max = MAX_FILE_LINES) {
-  const lines = String(content ?? "")
+  const raw = String(content ?? "");
+  if (raw.length > MAX_IMPORT_BYTES || new TextEncoder().encode(raw).byteLength > MAX_IMPORT_BYTES) {
+    throw new Error("Import exceeds the 4 MiB size limit.");
+  }
+  const lines = raw
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -202,7 +207,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     throw error;
   }
 }
-return { MAX_BATCH, MAX_FILE_LINES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1652,6 +1657,7 @@ const fallback = {
     "error.countEmpty": "Repeat count cannot be blank.",
     "error.countRange": "Repeat count must be between 1 and {max}.",
     "error.linesEmpty": "Add at least one non-empty line.",
+    "error.importSize": "Import exceeds the 4 MiB size limit.",
     "error.linesMax": "Maximum {max} lines per import.",
     "error.draftsMax": "Maximum {max} drafts per session.",
     "error.messageEmpty": "Message cannot be blank.",
@@ -1692,6 +1698,7 @@ const fallback = {
     "error.countEmpty": "Tekrar sayısı boş olamaz.",
     "error.countRange": "Tekrar sayısı 1-{max} olmalı.",
     "error.linesEmpty": "Liste boş. Her satıra bir mesaj yaz.",
+    "error.importSize": "İçe aktarma 4 MiB boyut sınırını aşıyor."
     "error.linesMax": "Bir seferde en fazla {max} satır.",
     "error.draftsMax": "Bir oturumda en fazla {max} taslak tutulabilir.",
     "error.messageEmpty": "Mesaj boş olamaz.",
@@ -1764,7 +1771,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -1779,7 +1786,9 @@ function assertRepeat(raw, t) {
   return n;
 }
 function parseLines(raw, t) {
-  const lines = String(raw ?? "").replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const text = String(raw ?? "");
+  if(text.length>MAX_IMPORT_BYTES||new TextEncoder().encode(text).byteLength>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   if (!lines.length) throw new Error(t("error.linesEmpty"));
   if (lines.length > MAX_IMPORT) throw new Error(t("error.linesMax", { max: MAX_IMPORT }));
   return lines;
@@ -2067,7 +2076,10 @@ function QueueView(ctx, props) {
   async function runFile(file) {
     const ref = scopeRef();
     if (!file || busy() || !sameSession(ref)) return;
-    try { await addLines(await file.text(), ref); }
+    try {
+      if(file.size>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
+      await addLines(await file.text(), ref);
+    }
     catch (err) { if (sameSession(ref)) error(err); }
   }
   async function publish() {

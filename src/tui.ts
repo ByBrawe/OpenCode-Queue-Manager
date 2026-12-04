@@ -4,10 +4,11 @@
  * All reordering/editing happens in a private draft list BEFORE publishing.
  */
 import { Plugin } from "@opencode/plugin/tui";
-import { readFile } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   MAX_BATCH,
+  MAX_IMPORT_BYTES,
   assertNativeInbox,
   awaitQueueRequest,
   deleteAt,
@@ -28,6 +29,7 @@ type DraftState = { sessions: Record<string, string[]>; admissions?: Record<stri
 
 type MenuOption = { title: string; value: string; description?: string };
 const MAX_DRAFTS = 2000;
+const PAGE_SIZE = 50;
 
 export default Plugin.define({
   id: "queue.manager.tui",
@@ -126,12 +128,34 @@ export default Plugin.define({
       message("Draft ready", `${count} items added. Use 'Publish drafts' to send them to the native queue.`);
     }
 
+    async function readImportFile(filename: string): Promise<string> {
+      const initial = await stat(filename);
+      if (!initial.isFile()) throw new Error("Choose a regular text file.");
+      if (initial.size > MAX_IMPORT_BYTES) throw new Error("Import exceeds the 4 MiB size limit.");
+      const handle = await open(filename,"r");
+      try {
+        const info=await handle.stat();
+        if(!info.isFile()||info.size>MAX_IMPORT_BYTES)throw new Error("Choose a regular text file no larger than 4 MiB.");
+        // The file can grow after stat; never read more than the cap plus one.
+        const bytes=Buffer.allocUnsafe(MAX_IMPORT_BYTES+1);
+        let offset=0;
+        while(offset<bytes.length){
+          const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
+          if(!bytesRead)break;
+          offset+=bytesRead;
+        }
+        if(offset>MAX_IMPORT_BYTES)throw new Error("Import exceeds the 4 MiB size limit.");
+        return bytes.subarray(0,offset).toString("utf8");
+      }finally{await handle.close();}
+    }
+
     async function importFile(id: string) {
       const filename = await getText("Import UTF-8 .txt file (one message per line)", "C:\\path\\messages.txt");
       if (!filename) return;
       try {
         const path = resolve(filename.replace(/^~(?=[/\\])/, process.env.HOME ?? process.env.USERPROFILE ?? "~"));
-        const content = await readFile(path, "utf8");
+        if(sessionID()!==id)return;
+        const content = await readImportFile(path);
         const lines = parseMessageLines(content);
         const ok = await ctx.ui.dialog.confirm({
           title: "Import message list",
@@ -153,21 +177,55 @@ export default Plugin.define({
       message("Added", "Message appended to the draft list.");
     }
 
+    type PageState={query:string;page:number};
+    function pageOf<T>(rows: T[],state: PageState,searchText:(row:T)=>string){
+      const query=state.query.trim().toLocaleLowerCase();
+      const matches=rows.map((row,index)=>({row,index})).filter(({row})=>!query||searchText(row).toLocaleLowerCase().includes(query));
+      const pages=Math.max(1,Math.ceil(matches.length/PAGE_SIZE));
+      state.page=Math.max(0,Math.min(state.page,pages-1));
+      return {visible:matches.slice(state.page*PAGE_SIZE,(state.page+1)*PAGE_SIZE),total:matches.length,pages};
+    }
+    function pageControls(state:PageState,pages:number):MenuOption[]{
+      return [
+        {title:state.query?"Change search: "+summarize(state.query,40):"Search",value:"nav:search"},
+        ...(state.query?[{title:"Clear search",value:"nav:reset"}]:[]),
+        ...(state.page>0?[{title:"Previous page",value:"nav:prev"}]:[]),
+        ...(state.page+1<pages?[{title:"Next page",value:"nav:next"}]:[]),
+        {title:"Refresh",value:"nav:refresh"},
+        {title:"Back",value:"back"},
+      ];
+    }
+    async function handlePageNavigation(id:string,choice:string,state:PageState):Promise<boolean>{
+      if(!choice.startsWith("nav:"))return false;
+      if(choice==="nav:search"){
+        const next=await getText("Search messages",state.query||"Enter text or ID");
+        if(next&&sessionID()===id){state.query=next;state.page=0;}
+      }else if(choice==="nav:reset"){state.query="";state.page=0;}
+      else if(choice==="nav:prev")state.page--;
+      else if(choice==="nav:next")state.page++;
+      return true;
+    }
     async function manageDrafts(id: string) {
+      const state:PageState={query:"",page:0};
       for (;;) {
         if (sessionID() !== id) return;
         const list = entries(id);
         if (!list.length) return ctx.ui.dialog.alert({ title: "Drafts", message: "Draft list is empty." });
-        const selected = await choose(`Drafts (${list.length}) - choose one`, [
-          ...list.map((text, index) => ({
+        const {visible,total,pages}=pageOf(list,state,text=>text);
+        const selected = await choose(`Drafts (${total}/${list.length}) · page ${state.page+1}/${pages}`, [
+          ...visible.map(({row:text,index}) => ({
             title: `${String(index + 1).padStart(3, "0")}. ${summarize(text)}`,
-            value: String(index),
+            value: "draft:"+index,
           })),
-          { title: "Back", value: "back" },
+          ...pageControls(state,pages),
         ]);
-        if (!selected || selected === "back") return;
-        const i = Number(selected);
+        if (!selected || selected === "back" || sessionID()!==id) return;
+        if(await handlePageNavigation(id,selected,state))continue;
+        if(!selected.startsWith("draft:"))continue;
+        const i = Number(selected.slice(6));
+        if(!visible.some(row=>row.index===i))continue;
         const action = await choose(`Draft #${i + 1}`, [
+          { title: "View message", value: "view" },
           { title: "Replace text", value: "edit" },
           { title: "Move up", value: "up" },
           { title: "Move down", value: "down" },
@@ -179,7 +237,10 @@ export default Plugin.define({
         ]);
         if (!action || action === "back") continue;
         try {
-          if (action === "edit") {
+          if (sessionID()!==id)return;
+          if(action==="view"){
+            await ctx.ui.dialog.alert({title:"Draft #"+(i+1),message:list[i].slice(0,8000)+(list[i].length>8000?"\n… (preview truncated)":"")});
+          } else if (action === "edit") {
             const next = await getText(`Replace draft #${i + 1}`, summarize(list[i], 65));
             if (next) await storeEntries(id, editAt(list, i, next), list);
           } else if (action === "delete") {
@@ -317,33 +378,42 @@ export default Plugin.define({
     }
 
     async function nativeInbox(id: string) {
+      const state:PageState={query:"",page:0};
       for (;;) {
         if (sessionID() !== id) return;
         const all = await listNative(id);
+        if(sessionID()!==id)return;
         if (!all.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No pending items." });
-        const selection = await choose(`OpenCode native inbox (${all.length})`, [
-          ...all.map((item, index) => ({
-            title: `${String(index + 1).padStart(3, "0")}. ${item.type === "user" || item.type === "synthetic" ? summarize(item.payload.text) : `[${item.type}]`}`,
-            value: item.id,
-            description: item.delivery,
+        const preview=(item:typeof all[number])=>item.type==="user"||item.type==="synthetic"?String(item.payload?.text??""):"["+item.type+"]";
+        const {visible,total,pages}=pageOf(all,state,item=>[preview(item),item.id,item.type,item.delivery].join(" "));
+        const selection = await choose(`Native inbox (${total}/${all.length}) · page ${state.page+1}/${pages}`, [
+          ...visible.map(({row:item,index}) => ({
+            title: `${String(index + 1).padStart(3, "0")}. ${summarize(preview(item))}`,
+            value: "item:"+item.id,
+            description: item.delivery+(isCancelableUserPrompt(item)?"":" · Protected"),
           })),
+          ...pageControls(state,pages),
+        ]);
+        if (!selection || selection === "back" || sessionID()!==id) return;
+        if(await handlePageNavigation(id,selection,state))continue;
+        if(!selection.startsWith("item:"))continue;
+        const item = visible.find(({row})=>row.id===selection.slice(5))?.row;
+        if (!item) continue;
+        const decision = await choose(`Pending item (${item.type})`, [
+          {title:"View message / ID",value:"view"},
+          ...(isCancelableUserPrompt(item)?[{ title: "Cancel this pending item", value: "cancel" }]:[]),
           { title: "Back", value: "back" },
         ]);
-        if (!selection || selection === "back") return;
-        const item = all.find((row) => row.id === selection);
-        if (!item) continue;
-        if (!isCancelableUserPrompt(item)) {
-          await ctx.ui.dialog.alert({ title: "Read-only pending item", message: "Only ordinary queued user prompts can be cancelled; Goal, Loop and host-owned items are protected." });
+        if(sessionID()!==id)return;
+        if(decision==="view"){
+          const text=preview(item);
+          await ctx.ui.dialog.alert({title:item.id,message:item.type+" · "+item.delivery+(isCancelableUserPrompt(item)?"":" · Protected")+"\n\n"+text.slice(0,8000)+(text.length>8000?"\n… (preview truncated)":"")});
           continue;
         }
-        const decision = await choose(`Pending item (${item.type})`, [
-          { title: "Cancel this pending item", value: "cancel" },
-          { title: "Back", value: "back" },
-        ]);
-        if (decision !== "cancel") continue;
+        if (decision !== "cancel" || !isCancelableUserPrompt(item)) continue;
         const confirmed = await ctx.ui.dialog.confirm({
           title: "Cancel pending item?",
-          message: "This cannot stop a message already being executed; only still-pending items can be cancelled.",
+          message: item.id+"\n"+summarize(preview(item),200)+"\nThis cannot stop a message already being executed; only still-pending items can be cancelled.",
           label: { confirm: "Cancel item", cancel: "Keep" },
         });
         if (confirmed) {
@@ -413,7 +483,7 @@ export default Plugin.define({
             { title: "Import lines from .txt", value: "import" },
             { title: `Manage draft list (${draftCount}) - edit, reorder, delete`, value: "drafts" },
             { title: "Reverse / sort draft list", value: "sort" },
-            { title: `Publish all drafts to OpenCode native queue (${draftCount})${drafts.admissions?.[id] ? " / retry reserved ID" : ""}`, value: "publish" },
+            { title: `Publish drafts to OpenCode native queue (${draftCount})${drafts.admissions?.[id] ? " / retry reserved ID" : ""}`, value: "publish" },
             ...(drafts.admissions?.[id] ? [{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
             { title: `View / cancel native pending messages (${pendingCount})`, value: "native" },
             { title: "Clear draft list", value: "clear-drafts" },
@@ -421,6 +491,7 @@ export default Plugin.define({
             { title: "Close", value: "exit" },
           ]);
           if (!item || item === "exit" || sessionID() !== id) return;
+          try {
           if (item === "repeat") await createRepeated(id);
           if (item === "one") await addOne(id);
           if (item === "import") await importFile(id);
@@ -431,6 +502,7 @@ export default Plugin.define({
           if (item === "native") await nativeInbox(id);
           if (item === "clear-drafts") await clearDrafts(id);
           if (item === "clear-native") await clearNativeUserPrompts(id);
+          } catch(error) { if(sessionID()===id)await reportError(error); }
         }
       } catch (error) {
         await reportError(error);

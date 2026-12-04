@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { MAX_IMPORT_BYTES, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -24,7 +24,9 @@ function assertRepeat(raw, t) {
   return n;
 }
 function parseLines(raw, t) {
-  const lines = String(raw ?? "").replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const text = String(raw ?? "");
+  if(text.length>MAX_IMPORT_BYTES||new TextEncoder().encode(text).byteLength>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   if (!lines.length) throw new Error(t("error.linesEmpty"));
   if (lines.length > MAX_IMPORT) throw new Error(t("error.linesMax", { max: MAX_IMPORT }));
   return lines;
@@ -312,7 +314,10 @@ function QueueView(ctx, props) {
   async function runFile(file) {
     const ref = scopeRef();
     if (!file || busy() || !sameSession(ref)) return;
-    try { await addLines(await file.text(), ref); }
+    try {
+      if(file.size>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
+      await addLines(await file.text(), ref);
+    }
     catch (err) { if (sameSession(ref)) error(err); }
   }
   async function publish() {

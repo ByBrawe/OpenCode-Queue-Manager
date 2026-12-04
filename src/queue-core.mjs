@@ -4,6 +4,7 @@
  */
 export const MAX_BATCH = 500;
 export const MAX_FILE_LINES = 1000;
+export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 
 export function normalizeCount(value, max = MAX_BATCH) {
   const n = Number(value);
@@ -20,7 +21,11 @@ export function repeatMessage(text, count) {
 }
 
 export function parseMessageLines(content, max = MAX_FILE_LINES) {
-  const lines = String(content ?? "")
+  const raw = String(content ?? "");
+  if (raw.length > MAX_IMPORT_BYTES || new TextEncoder().encode(raw).byteLength > MAX_IMPORT_BYTES) {
+    throw new Error("Import exceeds the 4 MiB size limit.");
+  }
+  const lines = raw
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((line) => line.trim())

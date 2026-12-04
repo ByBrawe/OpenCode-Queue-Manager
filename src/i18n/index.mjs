@@ -50,6 +50,7 @@ const fallback = {
     "error.countEmpty": "Repeat count cannot be blank.",
     "error.countRange": "Repeat count must be between 1 and {max}.",
     "error.linesEmpty": "Add at least one non-empty line.",
+    "error.importSize": "Import exceeds the 4 MiB size limit.",
     "error.linesMax": "Maximum {max} lines per import.",
     "error.draftsMax": "Maximum {max} drafts per session.",
     "error.messageEmpty": "Message cannot be blank.",
@@ -90,6 +91,7 @@ const fallback = {
     "error.countEmpty": "Tekrar sayısı boş olamaz.",
     "error.countRange": "Tekrar sayısı 1-{max} olmalı.",
     "error.linesEmpty": "Liste boş. Her satıra bir mesaj yaz.",
+    "error.importSize": "İçe aktarma 4 MiB boyut sınırını aşıyor."
     "error.linesMax": "Bir seferde en fazla {max} satır.",
     "error.draftsMax": "Bir oturumda en fazla {max} taslak tutulabilir.",
     "error.messageEmpty": "Mesaj boş olamaz.",
