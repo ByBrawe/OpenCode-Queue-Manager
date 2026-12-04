@@ -155,7 +155,8 @@ export default Plugin.define({
           offset+=bytesRead;
         }
         if(offset>MAX_IMPORT_BYTES)throw new Error("Import exceeds the 4 MiB size limit.");
-        return bytes.subarray(0,offset).toString("utf8");
+        try { return new TextDecoder("utf-8",{fatal:true}).decode(bytes.subarray(0,offset)); }
+        catch { throw new Error("Import must be a valid UTF-8 text file."); }
       }finally{await handle.close();}
     }
 
@@ -166,14 +167,16 @@ export default Plugin.define({
         const path = resolve(filename.replace(/^~(?=[/\\])/, process.env.HOME ?? process.env.USERPROFILE ?? "~"));
         if(sessionID()!==id)return;
         const content = await readImportFile(path);
+        if(sessionID()!==id)return;
         const lines = parseMessageLines(content);
         const ok = await ctx.ui.dialog.confirm({
           title: "Import message list",
           message: `Stage ${lines.length} messages from ${path}?`,
           label: { confirm: "Import", cancel: "Cancel" },
         });
-        if (!ok) return;
+        if (!ok || sessionID()!==id) return;
         await storeEntries(id, [...entries(id), ...lines]);
+        if(sessionID()!==id)return;
         message("Imported", `${lines.length} messages staged. Nothing has been submitted to OpenCode yet.`);
       } catch (error) {
         await reportError(error);

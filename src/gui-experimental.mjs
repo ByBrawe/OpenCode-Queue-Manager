@@ -254,7 +254,7 @@ function QueueView(ctx, props) {
       });
       clearSelection();notice(t("admissionReconciled"));
     }catch(err){if(sameSession(ref))error(err);}
-    finally{setBusy(false);if(sameSession(ref))void refreshInbox(ref,true);}
+    finally{if(sameSession(ref)){setBusy(false);void refreshInbox(ref,true);}}
   }
   async function discardUncertain() {
     if(busy()) return;
@@ -272,7 +272,7 @@ function QueueView(ctx, props) {
       });
       clearSelection();notice(t(matched?"resolvedAdmission":"resolvedMismatchedAdmission"));
     }catch(err){if(sameSession(ref))error(err);}
-    finally{setBusy(false);}
+    finally{if(sameSession(ref))setBusy(false);}
   }
   const clearSelection = () => { setSelected([]); setPage(0); };
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
@@ -345,32 +345,46 @@ function QueueView(ctx, props) {
       });
       if (!ok) return;
       assertDraftScope(ref);
-      await save([...current(), ...Array(n).fill(text)]);
+      save([...current(), ...Array(n).fill(text)]);
+      if(!sameSession(ref))return;
       clearSelection();
       notice(`${n} ${t("draftWord")} ✓`);
     } catch (err) { if (sameSession(ref)) error(err); }
-    finally { setBusy(false); }
+    finally { if(sameSession(ref))setBusy(false); }
+  }
+  function stageLines(raw,ref) {
+    const rows=parseLines(raw,t);
+    assertDraftScope(ref);
+    save([...current(),...rows]);
+    if(!sameSession(ref))return;
+    clearSelection();
+    notice(`${rows.length} ${t("draftWord")} ✓`);
   }
   async function addLines(raw, ref = scopeRef()) {
     if (busy() || !sameSession(ref)) return;
     setBusy(true);
-    try {
-      const rows = parseLines(raw, t);
-      assertDraftScope(ref);
-      await save([...current(), ...rows]);
-      clearSelection();
-      notice(`${rows.length} ${t("draftWord")} ✓`);
-    } catch (err) { if (sameSession(ref)) error(err); }
-    finally { setBusy(false); }
+    try { stageLines(raw,ref); }
+    catch (err) { if (sameSession(ref)) error(err); }
+    finally { if(sameSession(ref))setBusy(false); }
   }
   async function runFile(file) {
     const ref = scopeRef();
     if (!file || busy() || !sameSession(ref)) return;
+    setBusy(true);
     try {
       if(file.size>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
-      await addLines(await file.text(), ref);
+      // Keep the scope locked while reading. A second file or publish
+      // cannot overtake this import, and a stale read cannot stage drafts.
+      const bytes=await file.arrayBuffer();
+      if(!sameSession(ref))return;
+      if(bytes.byteLength>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
+      let raw;
+      try {raw=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}
+      catch {throw Error(t("error.importEncoding"));}
+      stageLines(raw,ref);
     }
     catch (err) { if (sameSession(ref)) error(err); }
+    finally { if(sameSession(ref))setBusy(false); }
   }
   async function publish() {
     if (busy()) return;
@@ -451,7 +465,7 @@ function QueueView(ctx, props) {
       }
       if (sameSession(ref)) { clearSelection(); notice(sent<limit?t("sendingStopped",{sent,total:limit}):t("publishCheckpoint",{confirmed,processed:sent})); }
     } catch (err) { if (!disposed && sameSession(ref)) error(new Error(t("publishCheckpoint",{confirmed,processed:sent})+" "+errorMessage(err))); }
-    finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (sameSession(ref)) await refreshInbox(ref, true); }
+    finally { if(sameSession(ref)){setPublishProgress(undefined);setStopSending(false);setBusy(false);await refreshInbox(ref,true);} }
   }
 
   async function edit(index) {
@@ -468,9 +482,9 @@ function QueueView(ctx, props) {
       const rows = current();
     if (rows[index] !== old) return error(new Error(t("error.listChanged")));
       rows[index] = text.trim();
-      await save(rows);
+      save(rows);
     } catch (err) { if (sameSession(ref)) error(err); }
-    finally { setBusy(false); }
+    finally { if(sameSession(ref))setBusy(false); }
   }
   // Publish has no native reorder API: only staged drafts may move.
   function commitOrder(result) {
@@ -562,10 +576,10 @@ function QueueView(ctx, props) {
       if (!ok) return;
       assertDraftScope(ref, snapshot);
       const keep = new Set(ids);
-      await save(snapshot.filter((_, i) => !keep.has(i)));
+      save(snapshot.filter((_, i) => !keep.has(i)));
       if (sameSession(ref)) clearSelection();
     } catch (err) { if (sameSession(ref)) error(err); }
-    finally { setBusy(false); }
+    finally { if(sameSession(ref))setBusy(false); }
   }
   async function clearAll() {
     const ref = scopeRef();
@@ -579,10 +593,10 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       assertDraftScope(ref, snapshot);
-      await save([]);
+      save([]);
       if (sameSession(ref)) clearSelection();
     } catch (err) { if (sameSession(ref)) error(err); }
-    finally { setBusy(false); }
+    finally { if(sameSession(ref))setBusy(false); }
   }
   async function cancelNative(all = false) {
     if (busy() || loading() || !nativeReady()) return;
@@ -617,7 +631,7 @@ function QueueView(ctx, props) {
       });
       if (sameSession(ref)) notice(t("cancelSummary",{count:outcome.acknowledged,skipped:outcome.skipped,remaining:outcome.total-outcome.processed}));
     } catch (err) { if (sameSession(ref)) error(new Error(t("cancelPartial",{count:removed})+" "+errorMessage(err))); }
-    finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (sameSession(ref)) { setPendingSelected([]); await refreshInbox(ref,true); } }
+    finally { if(sameSession(ref)){setPublishProgress(undefined);setStopSending(false);setBusy(false);setPendingSelected([]);await refreshInbox(ref,true);} }
   }
 
   const root = element("div", "oqm-root");
@@ -923,7 +937,9 @@ function QueueView(ctx, props) {
     lastDraftRows=undefined;
     setSelected([]); setPendingSelected([]); setNative([]); setPage(0); setStatus(""); setLoading(false);
     setNativeReady(false);setNativeError(false);setNativeCheckedAt(0);setNativeSearch("");setNativePage(0);nativeSearchBox.value="";
-    setPublishProgress(undefined);
+    // Old dialog/native callbacks retain their captured epoch. Unlock the
+    // new scope now; their finally blocks must not clear its busy state.
+    setBusy(false);setStopSending(false);setPublishProgress(undefined);
     finishDrag();
     if (ref?.connected) void refreshInbox(ref);
   });
