@@ -7,7 +7,7 @@
  */
 import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
 import { assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
@@ -162,6 +162,8 @@ function QueueView(ctx, props) {
   });
   let lastDraftRows;
   const [busy, setBusy] = createSignal(false);
+  const [publishProgress,setPublishProgress]=createSignal(undefined);
+  const [stopSending,setStopSending]=createSignal(false);
   const [status, setStatus] = createSignal("");
   const [loading, setLoading] = createSignal(false);
   let token = 0;
@@ -313,16 +315,21 @@ function QueueView(ctx, props) {
     if (!store.ready()) return;
     const rows = [...(store.value?.items ?? [])];
     if (!rows.length) return;
-    setBusy(true);
+    const selectedLimit=sendLimit.value;
+    const limit=selectedLimit==="all"?rows.length:Math.min(rows.length,Number(selectedLimit));
+    if(!Number.isSafeInteger(limit)||limit<1)return;
+    const label=limit===rows.length?t("sendAll"):t("sendBatch",{count:limit});
+    setStopSending(false);setBusy(true);
     let sent = 0;
     try {
       const ok = await ctx.dialogs.confirm({
-      title: t("sendAll"),
-      description: `${rows.length} → ${ref.id}. ${t("sendSafety")}${admission() ? "\n" + t("retryAdmission") : ""}`,
-      confirm: t("sendAll"),
+      title: label,
+      description: `${limit} / ${rows.length} → ${ref.id}. ${t("sendSafety")}${admission() ? "\n" + t("retryAdmission") : ""}`,
+      confirm: label,
     });
-      if (!ok) return;
-      while (sent < rows.length) {
+      if (!ok || !sameSession(ref)) return;
+      setPublishProgress({sent:0,total:limit});
+      while (sent < limit && !stopSending()) {
         // Do not accidentally send into a different routed session.
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         const currentRows = [...(store.value?.items ?? [])];
@@ -347,7 +354,7 @@ function QueueView(ctx, props) {
           found=result!=="missing";
           if(!found){
             const retry=await ctx.dialogs.confirm({title:t("retryMissingTitle"),description:receipt.id+"\n"+t("retryMissingHelp"),confirm:t("sendAll"),danger:true});
-            if(!retry)return;
+            if(!retry||stopSending())return;
           }
         }
         if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
@@ -361,11 +368,11 @@ function QueueView(ctx, props) {
           if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
           draft.items=currentRows.slice(1); delete draft.admission;
         });
-        if (sent % 10 === 0) setStatus(`${sent}/${rows.length} ${t("pendingWord")}…`);
+        setPublishProgress({sent,total:limit});
       }
-      if (sameSession(ref)) { clearSelection(); notice(`${sent} ${t("pendingWord")} ✓`); }
+      if (sameSession(ref)) { clearSelection(); notice(sent<limit?t("sendingStopped",{sent,total:limit}):`${sent} ${t("pendingWord")} ✓`); }
     } catch (err) { if (!disposed && sameSession(ref)) error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
-    finally { setBusy(false); if (!disposed) await refreshInbox(undefined, true); }
+    finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (!disposed) await refreshInbox(undefined, true); }
   }
 
   async function edit(index) {
@@ -390,11 +397,15 @@ function QueueView(ctx, props) {
   function commitOrder(result) {
     if (busy() || !result.changed) return;
     try {
-      save(result.items);
-      setSelected(result.selected);
-      // Unfilter after a move so the new position is visible and unambiguous.
-      if (search()) { setSearch(""); searchBox.value = ""; }
-      setPage(Math.floor((result.selected[0] ?? 0) / PER_PAGE));
+      batch(()=>{
+        save(result.items);
+        // The resulting indices belong to this exact local reorder; preserve
+        // them while still clearing selection on unrelated external edits.
+        lastDraftRows=[...result.items];
+        setSelected(result.selected);
+        if (search()) { setSearch(""); searchBox.value = ""; }
+        setPage(Math.floor((result.selected[0] ?? 0) / PER_PAGE));
+      });
     } catch (err) { error(err); }
   }
   function reorder(index, target) {
@@ -628,7 +639,14 @@ function QueueView(ctx, props) {
   paging.append(langButton("next", () => setPage(page() + 1))); listSection.append(paging);
   const bottom = element("div", "oqm-row");
   bottom.append(langButton("clearAll", clearAll, "oqm-danger"));
-  const sendButton=langButton("sendAll",publish,"oqm-primary");
+  const sendButton=button(t("sendAll"),publish,"oqm-primary");
+  const sendLimit=element("select");localize(sendLimit,"sendLimit","ariaLabel");
+  const limitLabel=localize(element("label","oqm-sub"),"sendLimit");
+  const allOption=localize(element("option"),"sendLimitAll");allOption.value="all";sendLimit.append(allOption);
+  for(const n of [25,50,100,200]){const option=element("option","",String(n));option.value=String(n);sendLimit.append(option);}
+  const [batchChoice,setBatchChoice]=createSignal("all");
+  sendLimit.value="all";sendLimit.addEventListener("change",()=>setBatchChoice(sendLimit.value));
+  bottom.append(limitLabel,sendLimit);
   const resolveButton=langButton("resolveAdmission",discardUncertain,"oqm-danger");
   bottom.append(sendButton,resolveButton); listSection.append(bottom);
   const admissionBanner=element("p","oqm-sub"); listSection.append(admissionBanner);
@@ -662,7 +680,22 @@ function QueueView(ctx, props) {
   nativePaging.append(nativePrevious,nativePageLabel,nativeNext);nativeSection.append(nativePaging);
 
   root.append(repeatSection, pasteSection, listSection, nativeSection);
-  const statusLabel = element("div", "oqm-status"); statusLabel.setAttribute("role", "status"); root.append(statusLabel);
+  const statusLabel = element("div", "oqm-status"); statusLabel.setAttribute("role", "status");
+  const publishingRow=element("div","oqm-section");
+  const sendingLabel=element("p","oqm-sub");sendingLabel.setAttribute("role","status");
+  const sendingBar=element("progress");sendingBar.style.width="100%";
+  const stopButton=langButton("stopSending",()=>setStopSending(true),"oqm-danger");
+  publishingRow.append(sendingLabel,sendingBar,stopButton);root.append(publishingRow,statusLabel);
+  createEffect(()=>{
+    const progress=publishProgress(),stopping=stopSending();
+    publishingRow.hidden=!progress;
+    stopButton.disabled=!progress||stopping;
+    if(progress){
+      sendingBar.max=progress.total;sendingBar.value=progress.sent;
+      sendingBar.setAttribute("aria-label",t("sendingProgress",{sent:progress.sent,total:progress.total}));
+      sendingLabel.textContent=stopping?t("stoppingSend"):t("sendingProgress",{sent:progress.sent,total:progress.total});
+    }
+  });
 
   // Reactivity only touches the changing sections; inputs never lose focus.
   createEffect(() => {
@@ -690,7 +723,10 @@ function QueueView(ctx, props) {
     const isBusy = busy() || !!pendingReceipt;
     resolveButton.hidden=!pendingReceipt;
     resolveButton.disabled=busy();
-    sendButton.disabled=busy() || !draftStore().ready() || !rows.length;
+    sendButton.disabled=busy() || !draftStore().ready() || !rows.length || !scopeRef()?.connected;
+    sendLimit.disabled=busy();
+    const limit=batchChoice()==="all"?rows.length:Math.min(rows.length,Number(batchChoice()));
+    sendButton.textContent=limit>=rows.length?t("sendAll"):t("sendBatch",{count:limit});
     admissionBanner.hidden=!pendingReceipt;
     admissionBanner.textContent=pendingReceipt ? t("retryAdmission")+" "+pendingReceipt.id : "";
     countLabel.textContent = `${rows.length} ${t("draftWord")} / ${nativeReady()?native().length:"?"} ${t("pendingWord")}`;
@@ -700,7 +736,9 @@ function QueueView(ctx, props) {
     wipe(draftList);
     if (!draftStore().ready()) draftList.append(element("div", "oqm-item oqm-muted", t("loadingDraft")));
     else if (!visible.length) draftList.append(element("div", "oqm-item oqm-muted", t("emptyDraft")));
+    const renderedScope=scopeRef();
     for (const row of visible) {
+      const freshRow=()=>sameSession(renderedScope)&&sameRows(rows,current())&&!busy()&&!admission();
       const item = element("div", "oqm-item");
       item.setAttribute("role", "listitem");
       item.setAttribute("aria-selected", String(chosen.has(row.index)));
@@ -709,16 +747,16 @@ function QueueView(ctx, props) {
       item.addEventListener("dragleave", () => { if (highlightedDrop === item) clearDropMarker(); });
       const check = input("checkbox", "", ""); check.checked = chosen.has(row.index); check.disabled = isBusy;
       check.setAttribute("aria-label", `#${row.index + 1} ${t("selectedWord")}`);
-      check.addEventListener("change", () => setSelected((was) => check.checked ? [...new Set([...was,row.index])] : was.filter((i) => i !== row.index)));
+      check.addEventListener("change", () => {if(freshRow())setSelected((was) => check.checked ? [...new Set([...was,row.index])] : was.filter((i) => i !== row.index));});
       const handle = button("⠿", () => {}, "oqm-drag-handle");
       handle.title = t("dragHelp");
       handle.setAttribute("aria-label", `#${row.index + 1} ${t("drag")}: Alt+↑/↓/Home/End`);
       handle.draggable = !isBusy;
       handle.disabled = isBusy;
-      handle.addEventListener("dragstart", (event) => prepareDrag(event, row.index));
+      handle.addEventListener("dragstart", (event) => {if(freshRow())prepareDrag(event,row.index);else event.preventDefault();});
       handle.addEventListener("dragend", finishDrag);
       handle.addEventListener("keydown", (event) => {
-        if (busy() || !event.altKey) return;
+        if (!freshRow() || !event.altKey) return;
         const mode = event.key === "ArrowUp" ? "up" : event.key === "ArrowDown" ? "down"
           : event.key === "Home" ? "start" : event.key === "End" ? "end" : null;
         if (!mode) return;
@@ -732,7 +770,6 @@ function QueueView(ctx, props) {
       item.append(check, handle, element("span", "oqm-index", String(row.index + 1).padStart(3,"0")));
       const msg = element("div", "oqm-content", summary(row.text, 600)); item.append(msg);
       const actions = element("div", "oqm-row");
-      const freshRow=()=>sameRows(rows,current());
       const up = button("↑", () => {if(freshRow())reorder(row.index, row.index - 1);}); up.title = t("singleUp"); up.disabled = isBusy || row.index === 0;
       const down = button("↓", () => {if(freshRow())reorder(row.index, row.index + 1);}); down.title = t("singleDown"); down.disabled = isBusy || row.index === rows.length - 1;
       const editBtn = button(t("edit"), () => {if(freshRow())return edit(row.index);}); editBtn.disabled = isBusy;
@@ -793,6 +830,7 @@ function QueueView(ctx, props) {
     token++;
     setSelected([]); setPendingSelected([]); setNative([]); setPage(0); setStatus(""); setLoading(false);
     setNativeReady(false);setNativeError(false);setNativeCheckedAt(0);setNativeSearch("");setNativePage(0);nativeSearchBox.value="";
+    setPublishProgress(undefined);
     finishDrag();
     if (ref?.connected) void refreshInbox(ref);
   });

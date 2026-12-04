@@ -222,15 +222,19 @@ export default Plugin.define({
       const snapshot = entries(id);
       if (!snapshot.length) return;
       const previous = drafts.admissions?.[id];
+      const choice=await choose("Messages in this batch",[{title:`All ${snapshot.length} drafts`,value:"all"},...[25,50,100,200].filter(n=>n<snapshot.length).map(n=>({title:`First ${n} drafts`,value:String(n)}))]);
+      if(!choice||sessionID()!==id)return;
+      const limit=choice==="all"?snapshot.length:Number(choice);
+      if(!Number.isSafeInteger(limit)||limit<1||limit>snapshot.length)return;
       const ok = await ctx.ui.dialog.confirm({
         title: "Publish to OpenCode native queue?",
-        message: `Send ${snapshot.length} messages to this session? They can execute and incur provider costs.${previous ? "\nUnresolved admission: retry uses the same native message ID. Review history first." : ""}`,
+        message: `Send ${limit} of ${snapshot.length} messages to this session? They can execute and incur provider costs.${previous ? "\nUnresolved admission: retry uses the same native message ID. Review history first." : ""}`,
         label: { confirm: "Publish", cancel: "Cancel" },
       });
       if (!ok || sessionID() !== id) return;
       let accepted = 0;
       try {
-        while(accepted < snapshot.length) {
+        while(accepted < limit) {
           if(sessionID() !== id) throw new Error("Session changed; publish stopped.");
           const rows=entries(id);
           const expected=snapshot.slice(accepted);
@@ -264,6 +268,7 @@ export default Plugin.define({
             if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
           }
           accepted++;
+          if(sessionID()!==id)throw new Error("Session changed after admission. The receipt is retained for review.");
           await updateDrafts(state=>{
             if(state.admissions?.[id]?.id!==reserved.id || !same(state.sessions[id]??[])) throw new Error("Drafts changed after admission.");
             state.sessions[id] = expected.slice(1);
@@ -276,7 +281,7 @@ export default Plugin.define({
         return;
       }
       await ctx.data.session.pending.sync(id);
-      message("Published",`${accepted} messages admitted to the native queue.`);
+      message("Published",`${accepted} messages admitted or reconciled; remaining drafts: ${entries(id).length}.`);
     }
 
     async function resolveAdmission(id: string) {
