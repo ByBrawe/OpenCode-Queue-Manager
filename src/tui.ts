@@ -414,8 +414,9 @@ export default Plugin.define({
         if(sessionID()!==id||!same(state.admissions?.[id])||current.length!==rows.length||current.some((v,i)=>v!==rows[i]))throw new Error("Session, receipt or drafts changed.");
         state.sessions[id]=current.slice(1);delete state.admissions![id];
       });
+      if(sessionID()!==id||drafts.admissions?.[id]||!sameDraftRows(rows.slice(1),entries(id)))throw new Error("Local checkpoint was not confirmed.");
       await syncPending(id);
-      message("Admission reconciled","Confirmed local draft removed. No native message was sent or cancelled.");
+      if(sessionID()===id)message("Admission reconciled","Confirmed local draft removed. No native message was sent or cancelled.");
     }
 
     async function resolveAdmission(id: string) {
@@ -436,6 +437,35 @@ export default Plugin.define({
         if(matched) state.sessions[id]=current.slice(1);
         delete state.admissions[id];
       });
+      if(sessionID()!==id||drafts.admissions?.[id]||!sameDraftRows(matched?rows.slice(1):rows,entries(id)))throw new Error("Local checkpoint was not confirmed.");
+      message("Receipt cleared",matched?"Local first draft discarded; native messages unchanged.":"Drafts preserved; native messages unchanged.");
+    }
+
+    async function keepDraftAndUnlock(id: string) {
+      const receipt=drafts.admissions?.[id]?{...drafts.admissions[id]}:undefined;
+      const rows=entries(id);
+      if(!receipt||sessionID()!==id||receipt.sessionID!==id||rows[0]!==receipt.text)return;
+      const lookup=()=>nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}),id);
+      const unchanged=()=>sessionID()===id&&sameAdmissionReceipt(drafts.admissions?.[id],receipt)&&sameDraftRows(rows,entries(id));
+      const first=await lookup();
+      if(!unchanged())throw new Error("Session, receipt or drafts changed.");
+      if(first!=="missing")return ctx.ui.dialog.alert({title:"Saved message found",message:"Keep the receipt and use Verify saved admission instead."});
+      const ok=await ctx.ui.dialog.confirm({
+        title:"Keep draft and clear missing receipt?",
+        message:receipt.id+"\nThe saved ID was not found. This does not prove the message never ran. A later publish uses a new ID and could duplicate earlier work. Keep all drafts and clear only this receipt? No native message will be sent or cancelled now.",
+        label:{confirm:"Keep draft / clear receipt",cancel:"Keep reservation"},
+      });
+      if(!ok||sessionID()!==id)return;
+      if(!unchanged())throw new Error("Session, receipt or drafts changed.");
+      const second=await lookup();
+      if(!unchanged())throw new Error("Session, receipt or drafts changed.");
+      if(second!=="missing")return ctx.ui.dialog.alert({title:"Saved message found",message:"Receipt and drafts were kept. Use Verify saved admission instead."});
+      await updateDrafts(state=>{
+        if(sessionID()!==id||!sameAdmissionReceipt(state.admissions?.[id],receipt)||!sameDraftRows(rows,state.sessions[id]))throw new Error("Session, receipt or drafts changed.");
+        delete state.admissions![id];
+      });
+      if(sessionID()!==id||drafts.admissions?.[id]||!sameDraftRows(rows,entries(id)))throw new Error("Local checkpoint was not confirmed.");
+      message("Receipt cleared","All drafts kept; no native message was sent. Review before publishing again.");
     }
 
     async function nativeInbox(id: string) {
@@ -550,7 +580,7 @@ export default Plugin.define({
             { title: `Manage draft list (${draftCount}) - edit, reorder, delete`, value: "drafts" },
             { title: "Reverse / sort draft list", value: "sort" },
             { title: `Publish drafts to OpenCode native queue (${draftCount})${drafts.admissions?.[id] ? " / retry reserved ID" : ""}`, value: "publish" },
-            ...(drafts.admissions?.[id] ? [{title:"Verify saved admission (no resend)",value:"verify-admission"},{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
+            ...(drafts.admissions?.[id] ? [{title:"Verify saved admission (no resend)",value:"verify-admission"},...(drafts.admissions[id].sessionID===id&&drafts.admissions[id].text===entries(id)[0]?[{title:"Keep draft / clear missing receipt",value:"keep-draft"}]:[]),{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
             { title: `View / cancel native pending messages (${pendingCount})`, value: "native" },
             { title: "Clear draft list", value: "clear-drafts" },
             { title: "Clear native queued user prompts", value: "clear-native" },
@@ -565,6 +595,7 @@ export default Plugin.define({
           if (item === "sort") await draftSort(id);
           if (item === "publish") await publishDrafts(id);
           if (item === "verify-admission") await verifyAdmission(id);
+          if (item === "keep-draft") await keepDraftAndUnlock(id);
           if (item === "resolve-admission") await resolveAdmission(id);
           if (item === "native") await nativeInbox(id);
           if (item === "clear-drafts") await clearDrafts(id);

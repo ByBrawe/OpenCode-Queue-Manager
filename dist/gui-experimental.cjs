@@ -1827,6 +1827,10 @@ const fallback = {
     "error.admissionPending": "An unresolved admission exists. Review the native inbox/history and retry using its saved ID, or discard the local first draft.",
     "retryAdmission": "Unresolved admission: retry uses the saved message ID. Review native inbox/history first.",
     "verifyAdmission": "Verify saved admission",
+    "keepDraftUnlock": "Keep draft / clear missing receipt",
+    "keepDraftWarning": "The saved ID was not found. This does not prove the message never ran. A later publish uses a new ID and could duplicate earlier work. Keep all drafts and clear only this receipt? No native message will be sent or cancelled now.",
+    "keepDraftFound": "The saved message was found. Keep the receipt and use Verify saved admission instead.",
+    "keepDraftDone": "All drafts kept; receipt cleared. No native message was sent. Review before publishing again.",
     "admissionQueued": "The exact saved message is pending in the native queue.",
     "admissionDelivered": "The exact saved message was delivered.",
     "admissionMissing": "The saved message was not found. The receipt and every draft were kept; no message was sent.",
@@ -1882,6 +1886,10 @@ const fallback = {
     "error.admissionPending": "Belirsiz gönderim var. Native kuyruk ve geçmişi kontrol et; aynı kayıtlı kimlikle tekrar dene veya ilk yerel taslağı sil.",
     "retryAdmission": "Belirsiz gönderim: tekrar denemede aynı mesaj kimliği kullanılır. Önce kuyruk ve geçmişi kontrol et.",
     "verifyAdmission": "Kayıtlı gönderimi doğrula",
+    "keepDraftUnlock": "Taslağı koru / bulunamayan kaydı temizle",
+    "keepDraftWarning": "Kayıtlı mesaj kimliği bulunamadı. Bu, mesajın hiç çalışmadığını kanıtlamaz. Sonraki gönderim yeni kimlik kullanır ve eski işi tekrarlayabilir. Tüm taslaklar korunsun, yalnızca bu kayıt temizlensin mi? Şimdi hiçbir native mesaj gönderilmeyecek veya iptal edilmeyecek.",
+    "keepDraftFound": "Kayıtlı mesaj bulundu. Kaydı koru ve Kayıtlı gönderimi doğrula seçeneğini kullan.",
+    "keepDraftDone": "Tüm taslaklar korundu; kayıt temizlendi. Native mesaj gönderilmedi. Yeniden göndermeden önce incele.",
     "admissionQueued": "Aynı kayıtlı mesaj native kuyrukta bekliyor.",
     "admissionDelivered": "Aynı kayıtlı mesaj teslim edilmiş.",
     "admissionMissing": "Kayıtlı mesaj bulunamadı. Kayıt ve tüm taslaklar korundu; mesaj gönderilmedi.",
@@ -2196,6 +2204,7 @@ function QueueView(ctx, props) {
         if(!sameReceipt(draft.admission))throw new Error(t("error.draftsChanged"));
         draft.items=rows.slice(1);delete draft.admission;
       });
+      if(!sameSession(ref)||store.value?.admission||!sameRows(rows.slice(1),store.value?.items))throw new Error(t("error.draftCheckpoint"));
       clearSelection();notice(t("admissionReconciled"));
     }catch(err){if(sameSession(ref))error(err);}
     finally{if(sameSession(ref)){setBusy(false);void refreshInbox(ref,true);}}
@@ -2214,9 +2223,39 @@ function QueueView(ctx, props) {
         if(matched) draft.items=rows.slice(1);
         delete draft.admission;
       });
+      if(!sameSession(ref)||store.value?.admission||!sameRows(matched?rows.slice(1):rows,store.value?.items))throw new Error(t("error.draftCheckpoint"));
       clearSelection();notice(t(matched?"resolvedAdmission":"resolvedMismatchedAdmission"));
     }catch(err){if(sameSession(ref))error(err);}
     finally{if(sameSession(ref))setBusy(false);}
+  }
+  // Explicitly unlock a missing receipt without discarding the user's text.
+  // A missing lookup is not proof of historical non-execution; a later
+  // publish may duplicate earlier work, so this must never be automatic.
+  async function keepDraftAndUnlock() {
+    if(busy())return;
+    const ref=scopeRef(),store=draftStore(),receipt=admission()?{...admission()}:undefined,rows=current();
+    if(!sameSession(ref)||!ref.connected||!store.ready()||!receipt||receipt.sessionID!==ref.id||rows[0]!==receipt.text)return;
+    setBusy(true);
+    try {
+      const lookup=()=>nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref);
+      const unchanged=()=>sameSession(ref)&&store.ready()&&sameAdmissionReceipt(store.value?.admission,receipt)&&sameRows(rows,store.value?.items);
+      const first=await lookup();
+      if(!unchanged())throw new Error(t("error.draftsChanged"));
+      if(first!=="missing"){setStatus(t("keepDraftFound"));return;}
+      const ok=await ctx.dialogs.confirm({title:t("keepDraftUnlock"),description:receipt.id+"\n"+t("keepDraftWarning"),confirm:t("keepDraftUnlock"),danger:true});
+      if(!ok||!sameSession(ref))return;
+      if(!unchanged())throw new Error(t("error.draftsChanged"));
+      const second=await lookup();
+      if(!unchanged())throw new Error(t("error.draftsChanged"));
+      if(second!=="missing"){setStatus(t("keepDraftFound"));return;}
+      mutateDrafts(ref,store,rows,draft=>{
+        if(!sameAdmissionReceipt(draft.admission,receipt))throw new Error(t("error.draftsChanged"));
+        delete draft.admission;
+      });
+      if(!sameSession(ref)||store.value?.admission||!sameRows(rows,store.value?.items))throw new Error(t("error.draftCheckpoint"));
+      clearSelection();notice(t("keepDraftDone"));
+    }catch(err){if(sameSession(ref))error(err);}
+    finally{if(sameSession(ref)){setBusy(false);void refreshInbox(ref,true);}}
   }
   const clearSelection = () => { setSelected([]); setPage(0); };
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
@@ -2691,8 +2730,9 @@ function QueueView(ctx, props) {
   sendLimit.value="all";sendLimit.addEventListener("change",()=>setBatchChoice(sendLimit.value));
   bottom.append(limitLabel,sendLimit);
   const verifyButton=langButton("verifyAdmission",verifyUncertain);
+  const keepDraftButton=langButton("keepDraftUnlock",keepDraftAndUnlock);
   const resolveButton=langButton("resolveAdmission",discardUncertain,"oqm-danger");
-  bottom.append(sendButton,verifyButton,resolveButton); listSection.append(bottom);
+  bottom.append(sendButton,verifyButton,keepDraftButton,resolveButton); listSection.append(bottom);
   const admissionBanner=element("p","oqm-sub"); listSection.append(admissionBanner);
 
   const nativeSection = element("div", "oqm-section");
@@ -2770,8 +2810,10 @@ function QueueView(ctx, props) {
     const isBusy = busy() || !!pendingReceipt;
     verifyButton.hidden=!pendingReceipt;
     verifyButton.disabled=busy()||!draftStore().ready()||!scopeRef()?.connected;
+    keepDraftButton.hidden=!pendingReceipt||pendingReceipt.sessionID!==scopeRef()?.id||pendingReceipt.text!==rows[0];
+    keepDraftButton.disabled=busy()||!draftStore().ready()||!scopeRef()?.connected;
     resolveButton.hidden=!pendingReceipt;
-    resolveButton.disabled=busy();
+    resolveButton.disabled=busy()||!draftStore().ready();
     sendButton.disabled=busy() || !draftStore().ready() || !rows.length || !scopeRef()?.connected;
     sendLimit.disabled=busy();
     const limit=batchChoice()==="all"?rows.length:Math.min(rows.length,Number(batchChoice()));
