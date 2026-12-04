@@ -91,8 +91,7 @@ export default Plugin.define({
 
     async function listNative(id: string) {
       const rows = await nativeRequest(10000,signal=>ctx.client.session.inbox.list({ sessionID: id }, { signal }),id);
-      assertNativeInbox(rows,id);
-      return rows;
+      return assertNativeInbox(rows,id);
     }
 
     async function choose(title: string, options: MenuOption[]): Promise<string | undefined> {
@@ -340,14 +339,14 @@ export default Plugin.define({
 
           let found=false;
           if(retrying){
-            const result=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}));
+            const result=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}),id);
             if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved)) throw new Error("Session or reservation changed.");
             found=result!=="missing";
             if(!found){
               const retry=await ctx.ui.dialog.confirm({title:"Reserved message is absent",message:reserved.id+"\nThe previous message may have been cancelled/deleted or never admitted. Sending again may start model work. Retry only if intended.",label:{confirm:"Retry",cancel:"Keep reservation"}});
               if(!retry)return;
               if(sessionID()!==id||!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or session changed.");
-              found=(await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal})))!=="missing";
+              found=(await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}),id))!=="missing";
             }
           }
           if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved) || !same(entries(id))) throw new Error("Drafts or session changed.");
@@ -384,7 +383,7 @@ export default Plugin.define({
       if(receipt.sessionID!==id)throw new Error("Receipt belongs to a different session.");
       const rows=entries(id);
       const same=(value:Admission|undefined)=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
-      const state=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}));
+      const state=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}),id);
       if(sessionID()!==id||!same(drafts.admissions?.[id]))throw new Error("Session or receipt changed.");
       if(state==="missing")return ctx.ui.dialog.alert({title:"Admission not found",message:"The receipt and every draft were kept. No native message was sent."});
       const detail=state==="pending"?"Exact message is still pending in the native queue.":"Exact message was delivered.";

@@ -156,7 +156,9 @@ async function awaitQueueRequest(signal, request) {
  * Unknown future item kinds remain visible, but no item from another session
  * or ambiguous duplicate identity may be used as a cancellation target.
  */
-function assertNativeInbox(items, sessionID) {
+function assertNativeInbox(response, sessionID) {
+  assertNativeMutationResponse(response);
+  const items=Array.isArray(response) ? response : response?.data;
   if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
   const ids = new Set();
   for (const item of items) {
@@ -245,9 +247,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
   const pendingMatch = async () => {
     if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
     const pending=await client.session.inbox.list(input,options);
-    assertNativeMutationResponse(pending);
-    const items=pending?.data??pending;
-    assertNativeInbox(items,reservation.sessionID);
+    const items=assertNativeInbox(pending,reservation.sessionID);
     const queued=items.find(item=>item?.id===reservation.id);
     if (!queued) return false;
     if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
@@ -257,6 +257,9 @@ async function findQueueAdmission(client, reservation, options = {}) {
   if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
+    const failure=response?.error?.data??response?.error??response?.data?.error?.data??response?.data?.error;
+    if (failure?._tag==="MessageNotFoundError" && failure.sessionID===reservation.sessionID &&
+        failure.messageID===reservation.id) return await pendingMatch() ? "pending" : "missing";
     assertNativeMutationResponse(response);
     const message=response?.data??response;
     if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
@@ -2023,6 +2026,11 @@ function QueueView(ctx, props) {
   let token = 0;
   let scopeEpoch = 0;
   let inboxController;
+  const operationControllers = new Set();
+  function abortOperations() {
+    for (const controller of operationControllers) controller.abort();
+    operationControllers.clear();
+  }
   let disposed = false;
   // SessionRef follows live reconnections and moves; capture values, not the mutable ref.
   const scopeRef = () => {
@@ -2078,7 +2086,7 @@ function QueueView(ctx, props) {
     const sameReceipt=value=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
     setBusy(true);
     try {
-      const state=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}));
+      const state=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref);
       if(!sameSession(ref)||!sameReceipt(store.value?.admission)||!sameRows(rows,current()))throw new Error(t("error.draftsChanged"));
       if(state==="missing"){setStatus(t("admissionMissing"));return;}
       const detail=t(state==="pending"?"admissionQueued":"admissionDelivered");
@@ -2096,7 +2104,7 @@ function QueueView(ctx, props) {
       });
       clearSelection();notice(t("admissionReconciled"));
     }catch(err){if(sameSession(ref))error(err);}
-    finally{setBusy(false);if(!disposed)void refreshInbox(undefined,true);}
+    finally{setBusy(false);if(sameSession(ref))void refreshInbox(ref,true);}
   }
   async function discardUncertain() {
     if(busy()) return;
@@ -2120,14 +2128,20 @@ function QueueView(ctx, props) {
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
-  function nativeRequest(timeout,request,ref=scopeRef()){
-    const signal=AbortSignal.timeout(timeout);
-    return awaitQueueRequest(signal,()=>{
-      // awaitQueueRequest enters the callback in a microtask. Recheck the
-      // captured server/session immediately before invoking the native API.
-      if(!ref?.connected||!sameSession(ref))throw new Error(t("error.sessionChanged"));
-      return request(signal);
-    });
+  async function nativeRequest(timeout,request,ref=scopeRef()){
+    if(!ref?.connected||!sameSession(ref))throw new Error(t("error.sessionChanged"));
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),timeout);
+    operationControllers.add(controller);
+    try {
+      return await awaitQueueRequest(controller.signal,()=>{
+        if(!sameSession(ref))throw new Error(t("error.sessionChanged"));
+        return request(controller.signal);
+      });
+    } finally {
+      clearTimeout(timer);
+      operationControllers.delete(controller);
+    }
   }
   async function refreshInbox(ref = scopeRef(), replace = false) {
     if (!sameSession(ref) || !ref.connected) return;
@@ -2139,7 +2153,10 @@ function QueueView(ctx, props) {
     const seq = ++token;
     setLoading(true);
     try {
-      const response = await awaitQueueRequest(controller.signal,()=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal: controller.signal }));
+      const response = await awaitQueueRequest(controller.signal,()=>{
+        if(seq!==token||!sameSession(ref))throw new Error(t("error.sessionChanged"));
+        return ref.client.session.inbox.list({ sessionID: ref.id }, { signal: controller.signal });
+      });
       if (seq !== token || !sameSession(ref)) return;
       if (controller.signal.aborted) throw new Error("Native inbox request timed out.");
       const rows=assertNativeInbox(response,ref.id);
@@ -2249,7 +2266,7 @@ function QueueView(ctx, props) {
 
         let found=false;
         if(retrying){
-          const result=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}));
+          const result=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref);
           if(!sameSession(ref)||!sameAdmissionReceipt(store.value?.admission,receipt))throw new Error(t("error.sessionChanged"));
           found=result!=="missing";
           if(!found){
@@ -2282,7 +2299,7 @@ function QueueView(ctx, props) {
       }
       if (sameSession(ref)) { clearSelection(); notice(sent<limit?t("sendingStopped",{sent,total:limit}):t("publishCheckpoint",{confirmed,processed:sent})); }
     } catch (err) { if (!disposed && sameSession(ref)) error(new Error(t("publishCheckpoint",{confirmed,processed:sent})+" "+errorMessage(err))); }
-    finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (!disposed) await refreshInbox(undefined, true); }
+    finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (sameSession(ref)) await refreshInbox(ref, true); }
   }
 
   async function edit(index) {
@@ -2432,17 +2449,17 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-      const live = assertNativeInbox(await nativeRequest(10000,signal=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal })),ref.id);
+      const live = assertNativeInbox(await nativeRequest(10000,signal=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal }),ref),ref.id);
       const cancelable = new Map(live.filter(isCancelableUserPrompt).map(item=>[item.id,item]));
       for (const item of items) {
-        if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
         if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
+        if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
         assertNativeMutationResponse(await nativeRequest(20000,signal=>ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal }),ref));
         removed++;
       }
       if (sameSession(ref)) notice(t("cancelRequested",{count:removed}));
     } catch (err) { if (sameSession(ref)) error(new Error(t("cancelPartial",{count:removed})+" "+errorMessage(err))); }
-    finally { setBusy(false); if (sameSession(ref)) setPendingSelected([]); if (!disposed) await refreshInbox(undefined, true); }
+    finally { setBusy(false); if (sameSession(ref)) { setPendingSelected([]); await refreshInbox(ref,true); } }
   }
 
   const root = element("div", "oqm-root");
@@ -2738,6 +2755,7 @@ function QueueView(ctx, props) {
   });
   createEffect(() => {
     scopeEpoch++;
+    abortOperations();
     inboxController?.abort(); inboxController = undefined;
     const ref = scopeRef();
     token++;
@@ -2751,7 +2769,7 @@ function QueueView(ctx, props) {
   const timer = setInterval(() => { if (!document.hidden && !busy() && section() === "native") void refreshInbox(); }, 6000);
   const onVisibility=()=>{if(!document.hidden&&!busy()&&section()==="native")void refreshInbox();};
   document.addEventListener("visibilitychange",onVisibility);
-  onCleanup(() => { disposed = true; clearInterval(timer); document.removeEventListener("visibilitychange",onVisibility); token++; scopeEpoch++; inboxController?.abort(); inboxController = undefined; finishDrag(); });
+  onCleanup(() => { disposed = true; clearInterval(timer); document.removeEventListener("visibilitychange",onVisibility); token++; scopeEpoch++; abortOperations(); inboxController?.abort(); inboxController = undefined; finishDrag(); });
   return root;
 }
 

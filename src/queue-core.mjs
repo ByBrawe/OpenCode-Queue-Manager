@@ -150,7 +150,9 @@ export async function awaitQueueRequest(signal, request) {
  * Unknown future item kinds remain visible, but no item from another session
  * or ambiguous duplicate identity may be used as a cancellation target.
  */
-export function assertNativeInbox(items, sessionID) {
+export function assertNativeInbox(response, sessionID) {
+  assertNativeMutationResponse(response);
+  const items=Array.isArray(response) ? response : response?.data;
   if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
   const ids = new Set();
   for (const item of items) {
@@ -239,9 +241,7 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   const pendingMatch = async () => {
     if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
     const pending=await client.session.inbox.list(input,options);
-    assertNativeMutationResponse(pending);
-    const items=pending?.data??pending;
-    assertNativeInbox(items,reservation.sessionID);
+    const items=assertNativeInbox(pending,reservation.sessionID);
     const queued=items.find(item=>item?.id===reservation.id);
     if (!queued) return false;
     if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
@@ -251,6 +251,9 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
+    const failure=response?.error?.data??response?.error??response?.data?.error?.data??response?.data?.error;
+    if (failure?._tag==="MessageNotFoundError" && failure.sessionID===reservation.sessionID &&
+        failure.messageID===reservation.id) return await pendingMatch() ? "pending" : "missing";
     assertNativeMutationResponse(response);
     const message=response?.data??response;
     if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
