@@ -13,10 +13,27 @@ const MAX_FILE_LINES = 1000;
 const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 const MAX_DRAFT_BYTES = 16 * 1024 * 1024;
 
+/** A malformed persisted draft list is not an empty list or a valid edit.
+ * Return a detached snapshot so callers cannot modify store-owned arrays.
+ */
+function snapshotDraftRows(rows) {
+  if (!Array.isArray(rows) || rows.some(value=>typeof value!=="string")) {
+    throw new Error("Draft storage is invalid; preserve the saved data and inspect the store before editing.");
+  }
+  return [...rows];
+}
+
+function sameDraftRows(expected, actual) {
+  return Array.isArray(expected) && Array.isArray(actual) &&
+    expected.length===actual.length && expected.every((value,index)=>typeof value==="string" && value===actual[index]);
+}
+
 /** Bound aggregate UTF-8 draft text (including repeated entries). Old
  * oversized stores remain readable and may be reduced or reordered.
  */
 function draftPayloadFits(next, previous = []) {
+  if (!Array.isArray(next) || !Array.isArray(previous) ||
+      next.some(text=>typeof text!=="string") || previous.some(text=>typeof text!=="string")) return false;
   const encoder = new TextEncoder();
   const sizes = new Map();
   let bytes = 0;
@@ -339,7 +356,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     throw error;
   }
 }
-return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, snapshotDraftRows, sameDraftRows, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1803,6 +1820,7 @@ const fallback = {
     "error.draftsLoading": "Drafts are still loading. Try again.",
     "error.sessionChanged": "Session changed; stopped sending.",
     "error.draftsChanged": "Draft list changed during sending; stopped.",
+    "error.draftCheckpoint": "Local draft update was not confirmed. Reopen the list before retrying.",
     "error.dragChanged": "Drafts changed while dragging. Try again.",
     "error.listChanged": "Draft list changed. Try again.",
     "error.sessionShort": "Session changed.",
@@ -1857,6 +1875,7 @@ const fallback = {
     "error.draftsLoading": "Taslaklar henüz yüklenmedi; yeniden dene.",
     "error.sessionChanged": "Oturum değişti; gönderim durduruldu.",
     "error.draftsChanged": "Taslak gönderim sırasında değişti; gönderim durduruldu.",
+    "error.draftCheckpoint": "Yerel taslak güncellemesi doğrulanamadı. Tekrar denemeden önce listeyi yeniden aç.",
     "error.dragChanged": "Liste sürükleme sırasında değişti. Yeniden dene.",
     "error.listChanged": "Liste değişti; tekrar dene.",
     "error.sessionShort": "Oturum değişti.",
@@ -1929,7 +1948,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, draftPayloadFits, sameDraftRows, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2115,7 +2134,7 @@ function QueueView(ctx, props) {
       ref.directory === now.directory && ref.workspaceID === now.workspaceID &&
       ref.client === now.client && ref.connected === now.connected;
   };
-  const sameRows = (snapshot, rows) => snapshot.length === rows.length && snapshot.every((value, index) => value === rows[index]);
+  const sameRows = sameDraftRows;
   const assertDraftScope = (ref, snapshot) => {
     if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
     if (snapshot && !sameRows(snapshot, current())) throw new Error(t("error.draftsChanged"));
@@ -2141,12 +2160,17 @@ function QueueView(ctx, props) {
     if (!applied) throw new Error(t("error.draftsChanged"));
   };
   const save = (rows) => {
-    const previous=current();
+    const ref=scopeRef(),store=draftStore(),previous=current();
     const bounded = limitDrafts(rows,previous,t);
-    mutateDrafts(scopeRef(), draftStore(), previous, draft => {
+    // Take a detached expected value: the host owns its store snapshot.
+    const expected=[...bounded];
+    mutateDrafts(ref,store,previous,draft => {
       if (draft.admission) throw new Error(t("error.admissionPending"));
-      draft.items = bounded;
+      draft.items = [...expected];
     });
+    if(!sameSession(ref)||!store.ready()||store.value?.admission||!sameRows(expected,store.value?.items)) {
+      throw new Error(t("error.draftCheckpoint"));
+    }
   };
   async function verifyUncertain() {
     if(busy())return;

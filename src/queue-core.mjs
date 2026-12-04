@@ -7,10 +7,27 @@ export const MAX_FILE_LINES = 1000;
 export const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 export const MAX_DRAFT_BYTES = 16 * 1024 * 1024;
 
+/** A malformed persisted draft list is not an empty list or a valid edit.
+ * Return a detached snapshot so callers cannot modify store-owned arrays.
+ */
+export function snapshotDraftRows(rows) {
+  if (!Array.isArray(rows) || rows.some(value=>typeof value!=="string")) {
+    throw new Error("Draft storage is invalid; preserve the saved data and inspect the store before editing.");
+  }
+  return [...rows];
+}
+
+export function sameDraftRows(expected, actual) {
+  return Array.isArray(expected) && Array.isArray(actual) &&
+    expected.length===actual.length && expected.every((value,index)=>typeof value==="string" && value===actual[index]);
+}
+
 /** Bound aggregate UTF-8 draft text (including repeated entries). Old
  * oversized stores remain readable and may be reduced or reordered.
  */
 export function draftPayloadFits(next, previous = []) {
+  if (!Array.isArray(next) || !Array.isArray(previous) ||
+      next.some(text=>typeof text!=="string") || previous.some(text=>typeof text!=="string")) return false;
   const encoder = new TextEncoder();
   const sizes = new Map();
   let bytes = 0;

@@ -10,6 +10,8 @@ import {
   MAX_BATCH,
   MAX_IMPORT_BYTES,
   draftPayloadFits,
+  snapshotDraftRows,
+  sameDraftRows,
   sameAdmissionReceipt,
   assertNativeInbox,
   assertNativeMutationResponse,
@@ -58,21 +60,28 @@ export default Plugin.define({
     }
 
     function entries(id: string): string[] {
-      return [...(drafts.sessions[id] ?? [])];
+      const sessions=drafts.sessions;
+      if (!sessions || typeof sessions!=="object" || Array.isArray(sessions)) throw new Error("Draft storage is unavailable or invalid.");
+      // An absent key is empty; an existing malformed value is not.
+      return snapshotDraftRows(Object.prototype.hasOwnProperty.call(sessions,id)?sessions[id]:[]);
     }
 
     async function storeEntries(id: string, list: string[], expected = entries(id)) {
       if (list.length > MAX_DRAFTS && list.length > expected.length) throw new Error("At most " + MAX_DRAFTS + " drafts per session.");
       if (!draftPayloadFits(list,expected)) throw new Error("Draft text exceeds 16 MiB per session. Remove or send existing drafts first.");
+      const next=snapshotDraftRows(list);
       await updateDrafts((state) => {
         if (sessionID() !== id) throw new Error("Session changed; draft edit cancelled.");
         if (state.admissions?.[id]) throw new Error("Resolve the pending admission before editing drafts.");
-        const current = state.sessions[id] ?? [];
-        if (current.length !== expected.length || current.some((value, index) => value !== expected[index])) {
+        const current=Object.prototype.hasOwnProperty.call(state.sessions,id)?state.sessions[id]:[];
+        if (!sameDraftRows(expected,current)) {
           throw new Error("Drafts changed; reopen the list before editing.");
         }
-        state.sessions[id] = list;
+        state.sessions[id] = [...next];
       });
+      if(sessionID()!==id||drafts.admissions?.[id]||!sameDraftRows(next,entries(id))) {
+        throw new Error("Local draft update was not confirmed. Reopen the list before retrying.");
+      }
     }
 
     async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>, id=sessionID()): Promise<T> {
@@ -133,7 +142,7 @@ export default Plugin.define({
         message: `Stage ${count} copies of '${summarize(text, 55)}'? No prompts will be sent yet.`,
         label: { confirm: "Stage", cancel: "Cancel" },
       });
-      if (!confirmed) return;
+      if (!confirmed || sessionID()!==id) return;
       await storeEntries(id, [...entries(id), ...repeatMessage(text, count)]);
       message("Draft ready", `${count} items added. Use 'Publish drafts' to send them to the native queue.`);
     }
@@ -185,7 +194,7 @@ export default Plugin.define({
 
     async function addOne(id: string) {
       const value = await getText("Add one draft message", "Your prompt");
-      if (!value) return;
+      if (!value || sessionID()!==id) return;
       await storeEntries(id, [...entries(id), value]);
       message("Added", "Message appended to the draft list.");
     }
@@ -278,13 +287,14 @@ export default Plugin.define({
     }
 
     async function draftSort(id: string) {
+      const snapshot = entries(id);
       const action = await choose("Reorder draft list", [
         { title: "Reverse order", value: "reverse" },
         { title: "Sort A-Z", value: "asc" },
         { title: "Sort Z-A", value: "desc" },
       ]);
-      if (!action) return;
-      const snapshot = entries(id);
+      if (!action || sessionID()!==id) return;
+      if (!sameDraftRows(snapshot,entries(id))) throw new Error("Drafts changed while the reorder menu was open.");
       const list = [...snapshot];
       if (action === "reverse") list.reverse();
       else list.sort((a, b) => a.localeCompare(b, "tr"));

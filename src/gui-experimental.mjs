@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { MAX_IMPORT_BYTES, draftPayloadFits, sameDraftRows, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -195,7 +195,7 @@ function QueueView(ctx, props) {
       ref.directory === now.directory && ref.workspaceID === now.workspaceID &&
       ref.client === now.client && ref.connected === now.connected;
   };
-  const sameRows = (snapshot, rows) => snapshot.length === rows.length && snapshot.every((value, index) => value === rows[index]);
+  const sameRows = sameDraftRows;
   const assertDraftScope = (ref, snapshot) => {
     if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
     if (snapshot && !sameRows(snapshot, current())) throw new Error(t("error.draftsChanged"));
@@ -221,12 +221,17 @@ function QueueView(ctx, props) {
     if (!applied) throw new Error(t("error.draftsChanged"));
   };
   const save = (rows) => {
-    const previous=current();
+    const ref=scopeRef(),store=draftStore(),previous=current();
     const bounded = limitDrafts(rows,previous,t);
-    mutateDrafts(scopeRef(), draftStore(), previous, draft => {
+    // Take a detached expected value: the host owns its store snapshot.
+    const expected=[...bounded];
+    mutateDrafts(ref,store,previous,draft => {
       if (draft.admission) throw new Error(t("error.admissionPending"));
-      draft.items = bounded;
+      draft.items = [...expected];
     });
+    if(!sameSession(ref)||!store.ready()||store.value?.admission||!sameRows(expected,store.value?.items)) {
+      throw new Error(t("error.draftCheckpoint"));
+    }
   };
   async function verifyUncertain() {
     if(busy())return;
