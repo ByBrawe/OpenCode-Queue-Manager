@@ -209,7 +209,15 @@ export function reserveQueueMessage(existing, sessionID, text) {
   }
   return {id:newQueueMessageID(),sessionID,text};
 }
+export function assertNativeMutationResponse(response) {
+  if (response === false || response?.accepted === false || response?.error ||
+      response?.data === false || response?.data?.accepted === false || response?.data?.error) {
+    throw new Error("Native operation was rejected or not confirmed; inspect current state.");
+  }
+  return response;
+}
 export function matchesQueueAdmission(response, reservation) {
+  assertNativeMutationResponse(response);
   const item=response?.data??response;
   return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
     item.delivery==="queue" && item.payload?.text===reservation.text &&
@@ -231,6 +239,7 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   const pendingMatch = async () => {
     if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
     const pending=await client.session.inbox.list(input,options);
+    assertNativeMutationResponse(pending);
     const items=pending?.data??pending;
     assertNativeInbox(items,reservation.sessionID);
     const queued=items.find(item=>item?.id===reservation.id);
@@ -242,6 +251,7 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
+    assertNativeMutationResponse(response);
     const message=response?.data??response;
     if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
         message.type!=="user" || message.text!==reservation.text ||

@@ -215,7 +215,15 @@ function reserveQueueMessage(existing, sessionID, text) {
   }
   return {id:newQueueMessageID(),sessionID,text};
 }
+function assertNativeMutationResponse(response) {
+  if (response === false || response?.accepted === false || response?.error ||
+      response?.data === false || response?.data?.accepted === false || response?.data?.error) {
+    throw new Error("Native operation was rejected or not confirmed; inspect current state.");
+  }
+  return response;
+}
 function matchesQueueAdmission(response, reservation) {
+  assertNativeMutationResponse(response);
   const item=response?.data??response;
   return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
     item.delivery==="queue" && item.payload?.text===reservation.text &&
@@ -237,6 +245,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
   const pendingMatch = async () => {
     if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
     const pending=await client.session.inbox.list(input,options);
+    assertNativeMutationResponse(pending);
     const items=pending?.data??pending;
     assertNativeInbox(items,reservation.sessionID);
     const queued=items.find(item=>item?.id===reservation.id);
@@ -248,6 +257,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
   if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
+    assertNativeMutationResponse(response);
     const message=response?.data??response;
     if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
         message.type!=="user" || message.text!==reservation.text ||
@@ -266,7 +276,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     throw error;
   }
 }
-return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, newQueueMessageID, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1707,6 +1717,7 @@ const fallback = {
     "stopSending": "Stop after current message",
     "stoppingSend": "Stopping after the current message…",
     "sendingProgress": "{sent} / {total} processed",
+    "publishCheckpoint": "{confirmed} native admissions confirmed; {processed} local drafts reconciled.",
     "sendingStopped": "Stopped sending after {sent} of {total}. Unsent drafts remain; admitted native messages are unchanged.",
     "nativeUpdated": "Last confirmed: {time}",
     "nativeProtected": "Host-managed / not cancelable",
@@ -1755,6 +1766,7 @@ const fallback = {
     "stopSending": "Mevcut mesajdan sonra dur",
     "stoppingSend": "Mevcut mesajdan sonra durduruluyor…",
     "sendingProgress": "{sent} / {total} işlendi",
+    "publishCheckpoint": "{confirmed} native gönderim doğrulandı; {processed} yerel taslak temizlendi.",
     "sendingStopped": "{sent} / {total} mesaj sonrası gönderim durdu. Gönderilmeyen taslaklar ve kabul edilen native mesajlar korunur.",
     "nativeUpdated": "Son doğrulama: {time}",
     "nativeProtected": "Host yönetiminde / iptal edilemez",
@@ -1844,7 +1856,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, draftPayloadFits, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2060,7 +2072,7 @@ function QueueView(ctx, props) {
   };
   async function verifyUncertain() {
     if(busy())return;
-    const ref=scopeRef(),store=draftStore(),receipt=admission(),rows=current();
+    const ref=scopeRef(),store=draftStore(),receipt=admission()?{...admission()}:undefined,rows=current();
     if(!receipt||!sameSession(ref)||!ref.connected||!store.ready())return;
     if(receipt.sessionID!==ref.id){error(new Error(t("error.sessionChanged")));return;}
     const sameReceipt=value=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
@@ -2074,6 +2086,10 @@ function QueueView(ctx, props) {
       if(rows[0]!==receipt.text){setStatus(detail+" "+t("resolveMismatchedAdmission"));return;}
       const ok=await ctx.dialogs.confirm({title:t("verifyAdmission"),description:detail+"\n"+receipt.id+"\n"+t("admissionCheckpoint"),confirm:t("save")});
       if(!ok||!sameSession(ref))return;
+      if(!sameReceipt(store.value?.admission)||!sameRows(rows,current()))throw new Error(t("error.draftsChanged"));
+      const verified=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref);
+      if(!sameSession(ref))return;
+      if(verified==="missing"){setStatus(t("admissionMissing"));return;}
       mutateDrafts(ref,store,rows,draft=>{
         if(!sameReceipt(draft.admission))throw new Error(t("error.draftsChanged"));
         draft.items=rows.slice(1);delete draft.admission;
@@ -2084,7 +2100,7 @@ function QueueView(ctx, props) {
   }
   async function discardUncertain() {
     if(busy()) return;
-    const ref=scopeRef(), store=draftStore(), receipt=admission(), rows=current();
+    const ref=scopeRef(), store=draftStore(), receipt=admission()?{...admission()}:undefined, rows=current();
     if(!receipt || !sameSession(ref) || !store.ready()) return;
     const matched=receipt.sessionID===ref.id && rows[0]===receipt.text;
     setBusy(true);
@@ -2092,7 +2108,7 @@ function QueueView(ctx, props) {
       const ok=await ctx.dialogs.confirm({title:t("resolveAdmission"),description:receipt.id+"\n"+t(matched?"resolveAdmissionHelp":"resolveMismatchedAdmission"),confirm:t("resolveAdmission"),danger:true});
       if(!ok || !sameSession(ref)) return;
       mutateDrafts(ref,store,rows,draft=>{
-        if(draft.admission?.id!==receipt.id) throw new Error(t("error.draftsChanged"));
+        if(!sameAdmissionReceipt(draft.admission,receipt)) throw new Error(t("error.draftsChanged"));
         if(matched) draft.items=rows.slice(1);
         delete draft.admission;
       });
@@ -2127,9 +2143,12 @@ function QueueView(ctx, props) {
       if (seq !== token || !sameSession(ref)) return;
       if (controller.signal.aborted) throw new Error("Native inbox request timed out.");
       const rows=assertNativeInbox(response,ref.id);
-      const cancelable=new Set(rows.filter(isCancelableUserPrompt).map(item=>item.id));
-      setNative(rows);
-      setPendingSelected((was) => was.filter(key => cancelable.has(key)));
+      const previous=new Map(native().map(item=>[item.id,item]));
+      const live=new Map(rows.filter(isCancelableUserPrompt).map(item=>[item.id,item]));
+      batch(()=>{
+        setPendingSelected(was=>was.filter(key=>sameCancelablePrompt(previous.get(key),live.get(key))));
+        setNative(rows);
+      });
       setNativeError(false); setNativeReady(true); setNativeCheckedAt(Date.now());
     } catch {
       if (seq === token && sameSession(ref)) {
@@ -2200,7 +2219,7 @@ function QueueView(ctx, props) {
     if(!Number.isSafeInteger(limit)||limit<1)return;
     const label=limit===rows.length?t("sendAll"):t("sendBatch",{count:limit});
     setStopSending(false);setBusy(true);
-    let sent = 0;
+    let sent = 0, confirmed = 0;
     try {
       const ok = await ctx.dialogs.confirm({
       title: label,
@@ -2226,12 +2245,12 @@ function QueueView(ctx, props) {
         // GUI writes are live-synchronous when ready, but the host persists
         // them asynchronously. This reduces duplicate retries; it cannot
         // promise crash-proof exactly-once delivery.
-        if (!sameSession(ref) || store.value?.admission?.id !== receipt.id) throw new Error(t("error.admissionPending"));
+        if (!sameSession(ref) || !sameAdmissionReceipt(store.value?.admission,receipt)) throw new Error(t("error.admissionPending"));
 
         let found=false;
         if(retrying){
           const result=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}));
-          if(!sameSession(ref)||store.value?.admission?.id!==receipt.id)throw new Error(t("error.sessionChanged"));
+          if(!sameSession(ref)||!sameAdmissionReceipt(store.value?.admission,receipt))throw new Error(t("error.sessionChanged"));
           found=result!=="missing";
           if(!found){
             if(stopSending())break;
@@ -2245,19 +2264,24 @@ function QueueView(ctx, props) {
         if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||store.value.admission.sessionID!==receipt.sessionID||store.value.admission.text!==receipt.text||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
           if(stopSending())break;
-          const accepted=await nativeRequest(20000,signal=>ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal}));
+          const accepted=await nativeRequest(20000,signal=>{
+            if(!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+            return ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal});
+          },ref);
           if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
         }
-        sent += 1;
+        confirmed += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         mutateDrafts(ref,store,currentRows,draft=>{
           if(draft.admission?.id!==receipt.id||draft.admission.sessionID!==receipt.sessionID||draft.admission.text!==receipt.text) throw new Error(t("error.draftsChanged"));
           draft.items=currentRows.slice(1); delete draft.admission;
         });
+        if(!sameSession(ref)||store.value?.admission||!sameRows(currentRows.slice(1),current()))throw new Error(t("error.draftsChanged"));
+        sent += 1;
         setPublishProgress({sent,total:limit});
       }
-      if (sameSession(ref)) { clearSelection(); notice(sent<limit?t("sendingStopped",{sent,total:limit}):`${sent} ${t("pendingWord")} ✓`); }
-    } catch (err) { if (!disposed && sameSession(ref)) error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
+      if (sameSession(ref)) { clearSelection(); notice(sent<limit?t("sendingStopped",{sent,total:limit}):t("publishCheckpoint",{confirmed,processed:sent})); }
+    } catch (err) { if (!disposed && sameSession(ref)) error(new Error(t("publishCheckpoint",{confirmed,processed:sent})+" "+errorMessage(err))); }
     finally { setPublishProgress(undefined);setStopSending(false);setBusy(false); if (!disposed) await refreshInbox(undefined, true); }
   }
 
@@ -2413,7 +2437,7 @@ function QueueView(ctx, props) {
       for (const item of items) {
         if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
         if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
-        await nativeRequest(20000,signal=>ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal }));
+        assertNativeMutationResponse(await nativeRequest(20000,signal=>ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal }),ref));
         removed++;
       }
       if (sameSession(ref)) notice(t("cancelRequested",{count:removed}));

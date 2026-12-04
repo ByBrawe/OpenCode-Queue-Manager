@@ -12,6 +12,7 @@ import {
   draftPayloadFits,
   sameAdmissionReceipt,
   assertNativeInbox,
+  assertNativeMutationResponse,
   awaitQueueRequest,
   deleteAt,
   editAt,
@@ -72,8 +73,7 @@ export default Plugin.define({
       });
     }
 
-    async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
-      const id=sessionID();
+    async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>, id=sessionID()): Promise<T> {
       const signal=AbortSignal.timeout(timeout);
       return awaitQueueRequest(signal,()=>{
         if(!id||sessionID()!==id)throw new Error("Session changed before native request.");
@@ -84,12 +84,13 @@ export default Plugin.define({
     async function syncPending(id: string) {
       // Refresh is presentation-only; a lost UI sync must not turn a committed
       // admission/cancel acknowledgement into a false mutation failure.
-      try { await nativeRequest(10000,async () => { await ctx.data.session.pending.sync(id); }); }
+      if(sessionID()!==id)return;
+      try { await nativeRequest(10000,async () => { await ctx.data.session.pending.sync(id); },id); }
       catch { if(sessionID()===id) message("Refresh pending", "Native operation was acknowledged; the terminal queue display could not be refreshed."); }
     }
 
     async function listNative(id: string) {
-      const rows = await nativeRequest(10000,signal=>ctx.client.session.inbox.list({ sessionID: id }, { signal }));
+      const rows = await nativeRequest(10000,signal=>ctx.client.session.inbox.list({ sessionID: id }, { signal }),id);
       assertNativeInbox(rows,id);
       return rows;
     }
@@ -314,7 +315,7 @@ export default Plugin.define({
         label: { confirm: "Publish", cancel: "Cancel" },
       });
       if (!ok || sessionID() !== id) return;
-      let accepted = 0;
+      let accepted = 0, confirmed = 0;
       try {
         while(accepted < limit) {
           if(sessionID() !== id) throw new Error("Session changed; publish stopped.");
@@ -351,10 +352,13 @@ export default Plugin.define({
           }
           if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved) || !same(entries(id))) throw new Error("Drafts or session changed.");
           if(!found){
-            const item=await nativeRequest(20000,signal=>ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal}));
+            const item=await nativeRequest(20000,signal=>{
+              if(!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or receipt changed before sending.");
+              return ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal});
+            },id);
             if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
           }
-          accepted++;
+          confirmed++;
           if(sessionID()!==id)throw new Error("Session changed after admission. The receipt is retained for review.");
           await updateDrafts(state=>{
             if(sessionID()!==id) throw new Error("Session changed after admission. The receipt is retained for review.");
@@ -362,18 +366,20 @@ export default Plugin.define({
             state.sessions[id] = expected.slice(1);
             delete state.admissions[id];
           });
+          if(sessionID()!==id||drafts.admissions?.[id]||entries(id).length!==expected.length-1||entries(id).some((v,i)=>v!==expected[i+1]))throw new Error("Local checkpoint was not confirmed.");
+          accepted++;
         }
       } catch(error) {
-        message("Partial publish",`${accepted} confirmed. Retry uses the reserved ID; review the native inbox/history first.`);
-        await reportError(error);
+        if(sessionID()===id){message("Partial publish",`${confirmed} native admissions confirmed; ${accepted} local drafts reconciled. Review native inbox/history before retry.`);
+        await reportError(error);}
         return;
       }
       await syncPending(id);
-      message("Published",`${accepted} messages admitted or reconciled; remaining drafts: ${entries(id).length}.`);
+      if(sessionID()===id)message("Published",`${confirmed} native admissions confirmed; ${accepted} local drafts reconciled. Remaining: ${entries(id).length}.`);
     }
 
     async function verifyAdmission(id: string) {
-      const receipt=drafts.admissions?.[id];
+      const receipt=drafts.admissions?.[id]?{...drafts.admissions[id]}:undefined;
       if(!receipt||sessionID()!==id)return;
       if(receipt.sessionID!==id)throw new Error("Receipt belongs to a different session.");
       const rows=entries(id);
@@ -385,6 +391,10 @@ export default Plugin.define({
       if(rows[0]!==receipt.text)return ctx.ui.dialog.alert({title:"Admission verified",message:detail+"\nThe receipt does not match the first draft. All local drafts were kept."});
       const ok=await ctx.ui.dialog.confirm({title:"Reconcile confirmed admission?",message:detail+"\n"+receipt.id+"\nRemove only the confirmed first local draft and its receipt? No native message will be sent or cancelled.",label:{confirm:"Reconcile local draft",cancel:"Keep receipt"}});
       if(!ok||sessionID()!==id)return;
+      if(!same(drafts.admissions?.[id]))throw new Error("Receipt changed.");
+      const verified=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}),id);
+      if(sessionID()!==id)return;
+      if(verified==="missing")return ctx.ui.dialog.alert({title:"Admission not found",message:"The receipt and drafts were kept; no native message was sent."});
       await updateDrafts(state=>{
         const current=state.sessions[id]??[];
         if(sessionID()!==id||!same(state.admissions?.[id])||current.length!==rows.length||current.some((v,i)=>v!==rows[i]))throw new Error("Session, receipt or drafts changed.");
@@ -395,7 +405,7 @@ export default Plugin.define({
     }
 
     async function resolveAdmission(id: string) {
-      const receipt=drafts.admissions?.[id];
+      const receipt=drafts.admissions?.[id]?{...drafts.admissions[id]}:undefined;
       if(!receipt) return;
       const rows=entries(id);
       const matched=receipt.sessionID===id&&rows[0]===receipt.text;
@@ -408,7 +418,7 @@ export default Plugin.define({
       await updateDrafts(state=>{
         if(sessionID()!==id) throw new Error("Session changed; receipt was retained.");
         const current=state.sessions[id]??[];
-        if(state.admissions?.[id]?.id!==receipt.id||current.length!==rows.length||current.some((value,index)=>value!==rows[index]))throw new Error("Drafts changed.");
+        if(!sameAdmissionReceipt(state.admissions?.[id],receipt)||current.length!==rows.length||current.some((value,index)=>value!==rows[index]))throw new Error("Drafts changed.");
         if(matched) state.sessions[id]=current.slice(1);
         delete state.admissions[id];
       });
@@ -459,7 +469,7 @@ export default Plugin.define({
             const live = await listNative(id);
             if (sessionID() !== id) return;
             if (!live.some((row) => sameCancelablePrompt(item,row))) continue;
-            await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }));
+            assertNativeMutationResponse(await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }),id));
             await syncPending(id);
           } catch (error) {
             await reportError(error);
@@ -488,7 +498,7 @@ export default Plugin.define({
         for (const item of pending) {
           if (sessionID() !== id) break;
           if (!sameCancelablePrompt(item,cancelable.get(item.id))) continue;
-          await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }));
+          assertNativeMutationResponse(await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }),id));
           done += 1;
         }
         await syncPending(id);
