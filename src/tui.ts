@@ -25,6 +25,7 @@ type Admission = { id: string; sessionID: string; text: string };
 type DraftState = { sessions: Record<string, string[]>; admissions?: Record<string, Admission> };
 
 type MenuOption = { title: string; value: string; description?: string };
+const MAX_DRAFTS = 2000;
 
 export default Plugin.define({
   id: "queue.manager.tui",
@@ -50,9 +51,15 @@ export default Plugin.define({
       return [...(drafts.sessions[id] ?? [])];
     }
 
-    async function storeEntries(id: string, list: string[]) {
+    async function storeEntries(id: string, list: string[], expected = entries(id)) {
+      if (list.length > MAX_DRAFTS) throw new Error("At most " + MAX_DRAFTS + " drafts per session.");
       await updateDrafts((state) => {
+        if (sessionID() !== id) throw new Error("Session changed; draft edit cancelled.");
         if (state.admissions?.[id]) throw new Error("Resolve the pending admission before editing drafts.");
+        const current = state.sessions[id] ?? [];
+        if (current.length !== expected.length || current.some((value, index) => value !== expected[index])) {
+          throw new Error("Drafts changed; reopen the list before editing.");
+        }
         state.sessions[id] = list;
       });
     }
@@ -128,6 +135,7 @@ export default Plugin.define({
 
     async function manageDrafts(id: string) {
       for (;;) {
+        if (sessionID() !== id) return;
         const list = entries(id);
         if (!list.length) return ctx.ui.dialog.alert({ title: "Drafts", message: "Draft list is empty." });
         const selected = await choose(`Drafts (${list.length}) - choose one`, [
@@ -153,13 +161,13 @@ export default Plugin.define({
         try {
           if (action === "edit") {
             const next = await getText(`Replace draft #${i + 1}`, summarize(list[i], 65));
-            if (next) await storeEntries(id, editAt(list, i, next));
+            if (next) await storeEntries(id, editAt(list, i, next), list);
           } else if (action === "delete") {
-            await storeEntries(id, deleteAt(list, i));
+            await storeEntries(id, deleteAt(list, i), list);
           } else if (action === "duplicate") {
             const next = [...list];
             next.splice(i + 1, 0, list[i]);
-            await storeEntries(id, next);
+            await storeEntries(id, next, list);
           } else {
             const target = {
               up: Math.max(0, i - 1),
@@ -167,7 +175,7 @@ export default Plugin.define({
               top: 0,
               bottom: list.length - 1,
             }[action];
-            if (target !== undefined) await storeEntries(id, moveAt(list, i, target));
+            if (target !== undefined) await storeEntries(id, moveAt(list, i, target), list);
           }
         } catch (error) {
           await reportError(error);
@@ -182,23 +190,25 @@ export default Plugin.define({
         { title: "Sort Z-A", value: "desc" },
       ]);
       if (!action) return;
-      const list = entries(id);
+      const snapshot = entries(id);
+      const list = [...snapshot];
       if (action === "reverse") list.reverse();
       else list.sort((a, b) => a.localeCompare(b, "tr"));
       if (action === "desc") list.reverse();
-      await storeEntries(id, list);
+      await storeEntries(id, list, snapshot);
       message("Sorted", "Only the local draft order was changed.");
     }
 
     async function clearDrafts(id: string) {
-      const count = entries(id).length;
+      const snapshot = entries(id);
+      const count = snapshot.length;
       if (!count) return;
       const ok = await ctx.ui.dialog.confirm({
         title: "Clear draft list?",
         message: `Delete ${count} draft entries? Native OpenCode pending prompts are NOT affected.`,
         label: { confirm: "Clear drafts", cancel: "Cancel" },
       });
-      if (ok) await storeEntries(id, []);
+      if (ok) await storeEntries(id, [], snapshot);
     }
 
     async function publishDrafts(id: string) {
@@ -243,7 +253,7 @@ export default Plugin.define({
           }
           if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id || !same(entries(id))) throw new Error("Drafts or session changed.");
           if(!found){
-            const item=await ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}});
+            const item=await ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal:AbortSignal.timeout(20000)});
             if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
           }
           accepted++;
@@ -283,7 +293,8 @@ export default Plugin.define({
 
     async function nativeInbox(id: string) {
       for (;;) {
-        const all = await ctx.client.session.inbox.list({ sessionID: id });
+        if (sessionID() !== id) return;
+        const all = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
         if (!all.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No pending items." });
         const selection = await choose(`OpenCode native inbox (${all.length})`, [
           ...all.map((item, index) => ({
@@ -313,9 +324,10 @@ export default Plugin.define({
         if (confirmed) {
           try {
             if (sessionID() !== id) return;
-            const live = await ctx.client.session.inbox.list({ sessionID: id });
+            const live = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+            if (sessionID() !== id) return;
             if (!live.some((row) => row.id === item.id && isCancelableUserPrompt(row))) continue;
-            await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id });
+            await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
             await ctx.data.session.pending.sync(id);
           } catch (error) {
             await reportError(error);
@@ -325,7 +337,7 @@ export default Plugin.define({
     }
 
     async function clearNativeUserPrompts(id: string) {
-      const all = await ctx.client.session.inbox.list({ sessionID: id });
+      const all = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
       const pending = all.filter(isCancelableUserPrompt);
       if (!pending.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No queued user prompts to cancel." });
       const ok = await ctx.ui.dialog.confirm({
@@ -337,12 +349,12 @@ export default Plugin.define({
       let done = 0;
       try {
         if (sessionID() !== id) return;
-        const live = await ctx.client.session.inbox.list({ sessionID: id });
+        const live = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
         const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
         for (const item of pending) {
           if (sessionID() !== id) break;
           if (!cancelable.has(item.id)) continue;
-          await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id });
+          await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
           done += 1;
         }
         await ctx.data.session.pending.sync(id);
@@ -363,7 +375,13 @@ export default Plugin.define({
         for (;;) {
           if (sessionID() !== id) return;
           const draftCount = entries(id).length;
-          const pendingCount = (await ctx.client.session.inbox.list({ sessionID: id })).length;
+          let pendingCount: number | string = "?";
+          try {
+            pendingCount = (await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) })).length;
+          } catch {
+            // Local drafts remain usable if the native inbox is temporarily unavailable.
+          }
+          if (sessionID() !== id) return;
           const item = await choose(`Queue Manager | ${draftCount} drafts | ${pendingCount} native pending`, [
             { title: "Repeat 10 / 25 / 50 / 100 / 200 / custom", value: "repeat" },
             { title: "Add one draft message", value: "one" },
