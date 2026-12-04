@@ -87,6 +87,8 @@ export function isCancelableUserPrompt(item) {
   const metadata = item.payload?.metadata;
   // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
   if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
+  // Native Automation inputs carry this host-owned marker in SDK 2.4.4.
+  if (metadata && Object.hasOwn(metadata, "automation")) return false;
   return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
 }
 
@@ -115,6 +117,7 @@ export function reserveQueueMessage(existing, sessionID, text) {
 export function matchesQueueAdmission(response, reservation) {
   const item=response?.data??response;
   return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
+    item.delivery==="queue" && item.payload?.text===reservation.text &&
     item.payload?.metadata?.opencode_queue_manager_admission===reservation.id;
 }
 
@@ -136,7 +139,7 @@ export async function findQueueAdmission(client, reservation, options = {}) {
   try {
     const response=await client.session.message.get({...input,messageID:reservation.id},options);
     const message=response?.data??response;
-    if (message?.id!==reservation.id || message.type!=="user" ||
+    if (message?.id!==reservation.id || message.type!=="user" || message.text!==reservation.text ||
         message.metadata?.opencode_queue_manager_admission!==reservation.id) {
       throw new Error("Reserved ID belongs to an unexpected delivered message.");
     }
