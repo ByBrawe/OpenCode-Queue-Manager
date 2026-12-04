@@ -81,6 +81,32 @@ export async function flushDrafts({ getNext, accept, dropAccepted }) {
   }
 }
 
+/** Settle the caller's wait even if a host ignores AbortSignal.
+ * Aborting a mutation is not proof that the host did not execute it.
+ * @template T
+ * @param {AbortSignal} signal
+ * @param {() => Promise<T> | T} request
+ * @returns {Promise<T>}
+ */
+export async function awaitQueueRequest(signal, request) {
+  if (signal.aborted) throw new Error("Native request cancelled or timed out; inspect current state.");
+  let onAbort;
+  const aborted = new Promise((_,reject) => {
+    onAbort = () => reject(new Error("Native request cancelled or timed out; inspect current state."));
+  });
+  signal.addEventListener("abort",onAbort,{once:true});
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => {
+        if (signal.aborted) throw new Error("Native request cancelled or timed out; inspect current state.");
+        return request();
+      }), aborted,
+    ]);
+  } finally {
+    signal.removeEventListener("abort",onAbort);
+  }
+}
+
 /** Validate the complete native response before exposing cancellation controls.
  * Unknown future item kinds remain visible, but no item from another session
  * or ambiguous duplicate identity may be used as a cancellation target.
@@ -101,7 +127,9 @@ export function assertNativeInbox(items, sessionID) {
 // Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
 export function isCancelableUserPrompt(item) {
   if (item?.type !== "user" || item.delivery !== "queue") return false;
-  const metadata = item.payload?.metadata;
+  if (typeof item.payload?.text !== "string") return false;
+  const metadata = item.payload.metadata;
+  if (metadata != null && (typeof metadata !== "object" || Array.isArray(metadata))) return false;
   // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
   if (metadata?.source === "goal" && typeof metadata.goalID === "string") return false;
   // Native Automation inputs carry this host-owned marker in SDK 2.4.4.

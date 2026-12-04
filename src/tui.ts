@@ -9,6 +9,7 @@ import { resolve } from "node:path";
 import {
   MAX_BATCH,
   assertNativeInbox,
+  awaitQueueRequest,
   deleteAt,
   editAt,
   reserveQueueMessage,
@@ -65,8 +66,20 @@ export default Plugin.define({
       });
     }
 
+    async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+      const signal=AbortSignal.timeout(timeout);
+      return awaitQueueRequest(signal,()=>request(signal));
+    }
+
+    async function syncPending(id: string) {
+      // Refresh is presentation-only; a lost UI sync must not turn a committed
+      // admission/cancel acknowledgement into a false mutation failure.
+      try { await nativeRequest(10000,async () => { await ctx.data.session.pending.sync(id); }); }
+      catch { if(sessionID()===id) message("Refresh pending", "Native operation was acknowledged; the terminal queue display could not be refreshed."); }
+    }
+
     async function listNative(id: string) {
-      const rows = await ctx.client.session.inbox.list({ sessionID: id }, { signal: AbortSignal.timeout(10000) });
+      const rows = await nativeRequest(10000,signal=>ctx.client.session.inbox.list({ sessionID: id }, { signal }));
       assertNativeInbox(rows,id);
       return rows;
     }
@@ -254,7 +267,7 @@ export default Plugin.define({
 
           let found=false;
           if(retrying){
-            const result=await findQueueAdmission(ctx.client,reserved,{signal:AbortSignal.timeout(10000)});
+            const result=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}));
             if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id) throw new Error("Session or reservation changed.");
             found=result!=="missing";
             if(!found){
@@ -264,7 +277,7 @@ export default Plugin.define({
           }
           if(sessionID()!==id || drafts.admissions?.[id]?.id!==reserved.id || !same(entries(id))) throw new Error("Drafts or session changed.");
           if(!found){
-            const item=await ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal:AbortSignal.timeout(20000)});
+            const item=await nativeRequest(20000,signal=>ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal}));
             if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
           }
           accepted++;
@@ -280,7 +293,7 @@ export default Plugin.define({
         await reportError(error);
         return;
       }
-      await ctx.data.session.pending.sync(id);
+      await syncPending(id);
       message("Published",`${accepted} messages admitted or reconciled; remaining drafts: ${entries(id).length}.`);
     }
 
@@ -339,8 +352,8 @@ export default Plugin.define({
             const live = await listNative(id);
             if (sessionID() !== id) return;
             if (!live.some((row) => row.id === item.id && isCancelableUserPrompt(row))) continue;
-            await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
-            await ctx.data.session.pending.sync(id);
+            await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }));
+            await syncPending(id);
           } catch (error) {
             await reportError(error);
           }
@@ -366,13 +379,13 @@ export default Plugin.define({
         for (const item of pending) {
           if (sessionID() !== id) break;
           if (!cancelable.has(item.id)) continue;
-          await ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
+          await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }));
           done += 1;
         }
-        await ctx.data.session.pending.sync(id);
-        message("Cleared", `${done} pending prompts cancellation requested.`);
+        await syncPending(id);
+        message("Cancellation acknowledged", `${done} cancellation requests acknowledged. Items may already have been delivered; inspect the queue.`);
       } catch (error) {
-        message("Partial clear", `${done} cancellations completed before the error.`);
+        message("Partial clear", `${done} cancellation requests acknowledged before an uncertain result.`);
         await reportError(error);
       }
     }

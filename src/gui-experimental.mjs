@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -102,7 +102,11 @@ function element(tag, className, textValue) {
 function button(text, handler, className) {
   const node = element("button", className, text);
   node.type = "button";
-  node.addEventListener("click", () => { Promise.resolve().then(handler).catch(err => console.error("[Queue Manager]", err)); });
+  node.addEventListener("click", () => {
+    if (node.disabled || !node.isConnected) return;
+    try { Promise.resolve(handler()).catch(err => console.error("[Queue Manager]", err)); }
+    catch (err) { console.error("[Queue Manager]", err); }
+  });
   return node;
 }
 function input(type, placeholder, className) {
@@ -237,6 +241,10 @@ function QueueView(ctx, props) {
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
+  function nativeRequest(timeout,request){
+    const signal=AbortSignal.timeout(timeout);
+    return awaitQueueRequest(signal,()=>request(signal));
+  }
   async function refreshInbox(ref = scopeRef(), replace = false) {
     if (!sameSession(ref) || !ref.connected) return;
     if (inboxController && !replace) return;
@@ -247,7 +255,7 @@ function QueueView(ctx, props) {
     const seq = ++token;
     setLoading(true);
     try {
-      const response = await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: controller.signal });
+      const response = await awaitQueueRequest(controller.signal,()=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal: controller.signal }));
       if (seq !== token || !sameSession(ref)) return;
       if (controller.signal.aborted) throw new Error("Native inbox request timed out.");
       const rows=assertNativeInbox(response,ref.id);
@@ -348,18 +356,19 @@ function QueueView(ctx, props) {
 
         let found=false;
         if(retrying){
-          const signal=AbortSignal.timeout(10000);
-          const result=await findQueueAdmission(ref.client,receipt,{signal});
+          const result=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}));
           if(!sameSession(ref)||store.value?.admission?.id!==receipt.id)throw new Error(t("error.sessionChanged"));
           found=result!=="missing";
           if(!found){
+            if(stopSending())break;
             const retry=await ctx.dialogs.confirm({title:t("retryMissingTitle"),description:receipt.id+"\n"+t("retryMissingHelp"),confirm:t("sendAll"),danger:true});
-            if(!retry||stopSending())return;
+            if(!retry)return;
+            if(stopSending())break;
           }
         }
         if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
-          const accepted=await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal:AbortSignal.timeout(20000)});
+          const accepted=await nativeRequest(20000,signal=>ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal}));
           if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
         }
         sent += 1;
@@ -522,16 +531,16 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-      const live = assertNativeInbox(await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: AbortSignal.timeout(10000) }),ref.id);
+      const live = assertNativeInbox(await nativeRequest(10000,signal=>ref.client.session.inbox.list({ sessionID: ref.id }, { signal })),ref.id);
       const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
         if (!cancelable.has(item.id)) continue;
         if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
-        await ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
+        await nativeRequest(20000,signal=>ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal }));
         removed++;
       }
-      if (sameSession(ref)) notice(`${removed} ${t("pendingWord")} ×`);
-    } catch (err) { if (sameSession(ref)) error(new Error(`${removed} ${t("pendingWord")}. ${errorMessage(err)}`)); }
+      if (sameSession(ref)) notice(t("cancelRequested",{count:removed}));
+    } catch (err) { if (sameSession(ref)) error(new Error(t("cancelPartial",{count:removed})+" "+errorMessage(err))); }
     finally { setBusy(false); if (sameSession(ref)) setPendingSelected([]); if (!disposed) await refreshInbox(undefined, true); }
   }
 
@@ -828,6 +837,7 @@ function QueueView(ctx, props) {
     inboxController?.abort(); inboxController = undefined;
     const ref = scopeRef();
     token++;
+    lastDraftRows=undefined;
     setSelected([]); setPendingSelected([]); setNative([]); setPage(0); setStatus(""); setLoading(false);
     setNativeReady(false);setNativeError(false);setNativeCheckedAt(0);setNativeSearch("");setNativePage(0);nativeSearchBox.value="";
     setPublishProgress(undefined);
