@@ -154,17 +154,19 @@ function QueueView(ctx, props) {
   const [status, setStatus] = createSignal("");
   const [loading, setLoading] = createSignal(false);
   let token = 0;
+  let scopeEpoch = 0;
+  let inboxController;
   let disposed = false;
   // SessionRef follows live reconnections and moves; capture values, not the mutable ref.
   const scopeRef = () => {
     const ref = session();
     if (!ref?.id || !ref.key || ref.pending || !ref.location?.directory || !ref.server) return undefined;
-    return { id: ref.id, key: ref.key, directory: ref.location.directory,
+    return { id: ref.id, key: ref.key, epoch: scopeEpoch, directory: ref.location.directory,
       workspaceID: ref.location.workspaceID, client: ref.server.client, connected: ref.server.connected };
   };
   const sameSession = (ref) => {
     const now = scopeRef();
-    return !disposed && !!ref && !!now && ref.key === now.key &&
+    return !disposed && !!ref && !!now && ref.key === now.key && ref.id === now.id && ref.epoch === now.epoch &&
       ref.directory === now.directory && ref.workspaceID === now.workspaceID &&
       ref.client === now.client && ref.connected === now.connected;
   };
@@ -215,26 +217,33 @@ function QueueView(ctx, props) {
         delete draft.admission;
       });
       clearSelection();notice(t(matched?"resolvedAdmission":"resolvedMismatchedAdmission"));
-    }catch(err){if(!disposed)error(err);}
+    }catch(err){if(sameSession(ref))error(err);}
     finally{setBusy(false);}
   }
   const clearSelection = () => { setSelected([]); setPage(0); };
   const error = (err) => { setStatus(`${t("error.prefix")}: ${errorMessage(err)}`); ctx.toast.show({ title: t("error.title"), description: errorMessage(err), variant: "error" }); };
   const notice = (text) => { setStatus(text); ctx.toast.show({ title: "Queue Manager", description: text, variant: "success" }); };
 
-  async function refreshInbox(ref = scopeRef()) {
+  async function refreshInbox(ref = scopeRef(), replace = false) {
     if (!sameSession(ref) || !ref.connected) return;
+    if (inboxController && !replace) return;
+    inboxController?.abort();
+    const controller = new AbortController();
+    inboxController = controller;
+    const timeout = setTimeout(() => controller.abort(), 10000);
     const seq = ++token;
     setLoading(true);
     try {
-      const response = await ref.client.session.inbox.list({ sessionID: ref.id });
-      if (seq !== token || !sameSession(ref)) return;
+      const response = await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: controller.signal });
+      if (controller.signal.aborted || seq !== token || !sameSession(ref)) return;
       if (!Array.isArray(response)) throw new Error("Invalid native inbox response");
       setNative(response);
       setPendingSelected((was) => was.filter((key) => response.some((item) => item.id === key && isCancelableUserPrompt(item))));
     } catch (err) {
       if (seq === token && sameSession(ref)) error(err);
     } finally {
+      clearTimeout(timeout);
+      if (inboxController === controller) inboxController = undefined;
       if (seq === token) setLoading(false);
     }
   }
@@ -257,7 +266,7 @@ function QueueView(ctx, props) {
       await save([...current(), ...Array(n).fill(text)]);
       clearSelection();
       notice(`${n} ${t("draftWord")} ✓`);
-    } catch (err) { if (!disposed) error(err); }
+    } catch (err) { if (sameSession(ref)) error(err); }
     finally { setBusy(false); }
   }
   async function addLines(raw, ref = scopeRef()) {
@@ -269,7 +278,7 @@ function QueueView(ctx, props) {
       await save([...current(), ...rows]);
       clearSelection();
       notice(`${rows.length} ${t("draftWord")} ✓`);
-    } catch (err) { if (!disposed) error(err); }
+    } catch (err) { if (sameSession(ref)) error(err); }
     finally { setBusy(false); }
   }
   async function runFile(file) {
@@ -325,7 +334,7 @@ function QueueView(ctx, props) {
         }
         if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
-          const accepted=await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}});
+          const accepted=await ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal:AbortSignal.timeout(20000)});
           if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
         }
         sent += 1;
@@ -339,7 +348,7 @@ function QueueView(ctx, props) {
       if (sameSession(ref)) clearSelection();
       notice(`${sent} ${t("pendingWord")} ✓`);
     } catch (err) { if (!disposed && sameSession(ref)) error(new Error(`${sent} ${t("pendingWord")}. ${errorMessage(err)}`)); }
-    finally { setBusy(false); await refreshInbox(); }
+    finally { setBusy(false); if (!disposed) await refreshInbox(undefined, true); }
   }
 
   async function edit(index) {
@@ -357,7 +366,7 @@ function QueueView(ctx, props) {
     if (rows[index] !== old) return error(new Error(t("error.listChanged")));
       rows[index] = text.trim();
       await save(rows);
-    } catch (err) { if (!disposed) error(err); }
+    } catch (err) { if (sameSession(ref)) error(err); }
     finally { setBusy(false); }
   }
   // Publish has no native reorder API: only staged drafts may move.
@@ -448,7 +457,7 @@ function QueueView(ctx, props) {
       const keep = new Set(ids);
       await save(snapshot.filter((_, i) => !keep.has(i)));
       if (sameSession(ref)) clearSelection();
-    } catch (err) { if (!disposed) error(err); }
+    } catch (err) { if (sameSession(ref)) error(err); }
     finally { setBusy(false); }
   }
   async function clearAll() {
@@ -465,7 +474,7 @@ function QueueView(ctx, props) {
       assertDraftScope(ref, snapshot);
       await save([]);
       if (sameSession(ref)) clearSelection();
-    } catch (err) { if (!disposed) error(err); }
+    } catch (err) { if (sameSession(ref)) error(err); }
     finally { setBusy(false); }
   }
   async function cancelNative(all = false) {
@@ -485,17 +494,17 @@ function QueueView(ctx, props) {
     });
       if (!ok) return;
       if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-      const live = await ref.client.session.inbox.list({ sessionID: ref.id });
+      const live = await ref.client.session.inbox.list({ sessionID: ref.id }, { signal: AbortSignal.timeout(10000) });
       const cancelable = new Set(live.filter(isCancelableUserPrompt).map((item) => item.id));
       for (const item of items) {
         if (!cancelable.has(item.id)) continue;
         if (!sameSession(ref)) throw new Error(t("error.sessionShort"));
-        await ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id });
+        await ref.client.session.inbox.cancel({ sessionID: ref.id, inboxID: item.id }, { signal: AbortSignal.timeout(20000) });
         removed++;
       }
-      notice(`${removed} ${t("pendingWord")} ×`);
-    } catch (err) { error(new Error(`${removed} ${t("pendingWord")}. ${errorMessage(err)}`)); }
-    finally { setBusy(false); if (sameSession(ref)) setPendingSelected([]); await refreshInbox(); }
+      if (sameSession(ref)) notice(`${removed} ${t("pendingWord")} ×`);
+    } catch (err) { if (sameSession(ref)) error(new Error(`${removed} ${t("pendingWord")}. ${errorMessage(err)}`)); }
+    finally { setBusy(false); if (sameSession(ref)) setPendingSelected([]); if (!disposed) await refreshInbox(undefined, true); }
   }
 
   const root = element("div", "oqm-root");
@@ -610,7 +619,7 @@ function QueueView(ctx, props) {
   const nativeSection = element("div", "oqm-section");
   nativeSection.append(localize(element("div", "oqm-sub"), "nativeHelp"));
   const nativeActions = element("div", "oqm-row");
-  nativeActions.append(langButton("refresh", () => refreshInbox()));
+  nativeActions.append(langButton("refresh", () => refreshInbox(undefined, true)));
   nativeActions.append(langButton("cancelSelected", () => cancelNative(false), "oqm-danger"));
   nativeActions.append(langButton("cancelAll", () => cancelNative(true), "oqm-danger"));
   nativeSection.append(nativeActions);
@@ -727,6 +736,8 @@ function QueueView(ctx, props) {
     for (const update of localized) update();
   });
   createEffect(() => {
+    scopeEpoch++;
+    inboxController?.abort(); inboxController = undefined;
     const ref = scopeRef();
     token++;
     setSelected([]); setPendingSelected([]); setNative([]); setPage(0); setStatus(""); setLoading(false);
@@ -734,7 +745,7 @@ function QueueView(ctx, props) {
     if (ref?.connected) void refreshInbox(ref);
   });
   const timer = setInterval(() => { if (!busy() && section() === "native") void refreshInbox(); }, 6000);
-  onCleanup(() => { disposed = true; clearInterval(timer); token++; finishDrag(); });
+  onCleanup(() => { disposed = true; clearInterval(timer); token++; scopeEpoch++; inboxController?.abort(); inboxController = undefined; finishDrag(); });
   return root;
 }
 
