@@ -102,13 +102,13 @@ function isCancelableUserPrompt(item) {
  * a different draft or silently retry without explicit user action.
  */
 function newQueueMessageID() {
-  const time=(BigInt(Date.now())*0x1000n).toString(16).padStart(12,"0");
+  const time=(BigInt(Date.now())*0x1000n).toString(16).slice(-12).padStart(12,"0");
   return "msg_"+time+globalThis.crypto.randomUUID().replaceAll("-","");
 }
 function reserveQueueMessage(existing, sessionID, text) {
   if (existing !== undefined && existing !== null) {
     if (existing.sessionID !== sessionID || existing.text !== text ||
-        typeof existing.id !== "string" || !/^msg_[0-9a-f]{44}$/.test(existing.id)) {
+        typeof existing.id !== "string" || !/^msg_[0-9a-f]{44,48}$/.test(existing.id)) {
       throw new Error("Unresolved queue admission does not match the first draft. Review native history before changing drafts.");
     }
     return {id:existing.id,sessionID,text};
