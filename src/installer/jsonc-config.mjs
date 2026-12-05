@@ -1,4 +1,5 @@
 import { mkdir, rename, rm, lstat, open, link } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -289,16 +290,20 @@ async function readBoundedRegularFile(file, maximum, expected) {
   if(expected && !sameFileSnapshot(expected,info)) throw new Error('File changed before reading: '+file);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error('Not a regular file: '+file);
   if (info.size>maximum) throw new Error('File exceeds '+maximum+' bytes: '+file);
-  const handle=await open(file,'r');
+  // Avoid opening a newly substituted FIFO or following a replaced last
+  // component on POSIX. The subsequent identity check still applies on Windows.
+  const flags=constants.O_RDONLY | (process.platform==='win32' ? 0 : (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0));
+  let handle;
   try {
+    handle=await open(file,flags);
     const opened=await handle.stat();
     if (!opened.isFile() || opened.size>maximum || !sameFileSnapshot(info,opened)) throw new Error('File changed during open: '+file);
     const chunks=[];
     let offset=0;
     // Small config files should not allocate the full 16 MiB allowance
     // on every snapshot comparison. Still detect concurrent growth.
-    while(offset<=maximum){
-      const chunk=Buffer.allocUnsafe(Math.min(65536,maximum+1-offset));
+    while(offset<=opened.size){
+      const chunk=Buffer.allocUnsafe(Math.min(65536,opened.size+1-offset));
       const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
       if(!bytesRead)break;
       chunks.push(chunk.subarray(0,bytesRead));
@@ -309,7 +314,12 @@ async function readBoundedRegularFile(file, maximum, expected) {
       throw new Error('File changed during reading: '+file);
     }
     return Buffer.concat(chunks,offset);
-  } finally {await handle.close();}
+  } catch(error) {
+    // The initial lstat already observed a file. A later ENOENT is a
+    // concurrent disappearance, not proof that this config never existed.
+    if(error?.code==='ENOENT')throw new Error('File disappeared during inspection; review before retrying: '+file,{cause:error});
+    throw error;
+  } finally {if(handle)await handle.close();}
 }
 
 async function readConfigSnapshotText(file, expected) {

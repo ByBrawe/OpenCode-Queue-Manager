@@ -121,7 +121,15 @@ export function systemRun(command, args = []) {
     windowsHide: true,
     timeout: args[0] === '--version' || (command === 'opencode' && args[0] === 'plugin' && args[1] === 'list') ? 10000 : 120000,
   });
-  return { code: result.status, stdout: result.stdout || '', stderr: result.stderr || '', error: result.error?.code };
+  let error=result.error?.code;
+  // cmd.exe itself can run successfully enough to report a missing command
+  // as a nonzero exit, not ENOENT. On Windows distinguish a genuinely absent
+  // CLI from an installed-but-broken one before allowing file-mode fallback.
+  if(process.platform==='win32' && command==='opencode' && args[0]==='--version' && result.status!==0 && !error) {
+    const found=spawnSync('where.exe',['opencode'],{encoding:'utf8',shell:false,windowsHide:true,timeout:3000});
+    if(found.status===1 && !found.error && !String(found.stdout||'').trim())error='ENOENT';
+  }
+  return { code: result.status, stdout: result.stdout || '', stderr: result.stderr || '', error };
 }
 
 export async function execute(argv, deps = {}) {
@@ -137,11 +145,11 @@ export async function execute(argv, deps = {}) {
   const npmOnly = ['install-opencode','uninstall-opencode'].includes(command);
   // Explicit file-mode operations do not depend on a CLI executable.
   const version = configOnly || npmOnly ? {code:null,stdout:'',stderr:''} : run('opencode', ['--version']);
-  const cliFound = version.code === 0;
+  const cliFound = version.code === 0 && !version.error;
   const versionText = (version.stdout || version.stderr || '').trim();
   const cliMajor = parseOpenCodeMajor(versionText);
   const cliV2 = cliFound && cliMajor >= 2;
-  const cliProbeUncertain = Boolean(!configOnly && !npmOnly && (version.error && version.error !== 'ENOENT' || cliFound && !Number.isFinite(cliMajor)));
+  const cliProbeUncertain = Boolean(!configOnly && !npmOnly && version.error !== 'ENOENT' && (!cliFound || !Number.isFinite(cliMajor)));
   if (['install','uninstall'].includes(command) && options.method === 'auto' && cliProbeUncertain) {
     throw new Error('OpenCode CLI version probe was incomplete or unrecognized. No config was changed. Repair the CLI or explicitly use --method config for Desktop-only registration.');
   }
