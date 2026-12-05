@@ -2484,7 +2484,7 @@ function QueueView(ctx, props) {
         // Do not accidentally send into a different routed session.
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         const currentRows=readDraftState(store).rows;
-        if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
+        if (!store.ready() || !sameRows(rows.slice(sent),currentRows)) throw new Error(t("error.draftsChanged"));
 
         let receipt, retrying=false;
         mutateDrafts(ref, store, currentRows, draft => {
@@ -2492,7 +2492,8 @@ function QueueView(ctx, props) {
           if(!sameAdmissionReceipt(draft.admission,sent===0?initialAdmission:undefined))throw new Error(t("error.draftsChanged"));
           retrying=!!draft.admission;
           receipt = reserveQueueMessage(draft.admission, ref.id, currentRows[0]);
-          draft.admission = receipt;
+          // Keep the operation identity detached from the mutable persisted value.
+          draft.admission = {...receipt};
         });
         // GUI writes are live-synchronous when ready, but the host persists
         // them asynchronously. This reduces duplicate retries; it cannot
@@ -2513,7 +2514,7 @@ function QueueView(ctx, props) {
             found=(await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref))!=="missing";
           }
         }
-        if(!sameSession(ref)||store.value?.admission?.id!==receipt.id||store.value.admission.sessionID!==receipt.sessionID||store.value.admission.text!==receipt.text||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+        if(!sameSession(ref)||!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
           if(stopSending())break;
           const accepted=await nativeRequest(20000,signal=>{
@@ -2527,7 +2528,7 @@ function QueueView(ctx, props) {
         confirmed += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
         mutateDrafts(ref,store,currentRows,draft=>{
-          if(draft.admission?.id!==receipt.id||draft.admission.sessionID!==receipt.sessionID||draft.admission.text!==receipt.text) throw new Error(t("error.draftsChanged"));
+          if(!sameAdmissionReceipt(draft.admission,receipt)) throw new Error(t("error.draftsChanged"));
           draft.items=currentRows.slice(1); delete draft.admission;
         });
         if(!sameSession(ref)||store.value?.admission||!sameRows(currentRows.slice(1),current()))throw new Error(t("error.draftsChanged"));

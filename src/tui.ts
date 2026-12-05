@@ -402,7 +402,7 @@ export default Plugin.define({
           if(sessionID() !== id) throw new Error("Session changed; publish stopped.");
           const rows=entries(id);
           const expected=snapshot.slice(accepted);
-          const same=(list:string[])=>list.length===expected.length&&list.every((value,index)=>value===expected[index]);
+          const same=(list:string[])=>sameDraftRows(expected,list);
           if(!same(rows)) throw new Error("Drafts changed; inspect the queue.");
           let receipt: Admission | undefined;
           let retrying = false;
@@ -414,7 +414,8 @@ export default Plugin.define({
             if(!sameAdmissionReceipt(admissions[id],accepted===0?previous:undefined)) throw new Error("Admission reservation changed; reopen the queue.");
             retrying=!!admissions[id];
             receipt=reserveQueueMessage(admissions[id],id,expected[0]);
-            admissions[id]=receipt;
+            // Never share the immutable operation identity with the mutable store.
+            admissions[id]={...receipt};
           });
           if(!receipt || sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],receipt)) throw new Error("Admission reservation changed.");
           const reserved: Admission=receipt;
@@ -648,7 +649,8 @@ export default Plugin.define({
       // Observe route changes even while a native request or dialog is pending.
       // This timer exists only while the manager is open; it makes no host calls.
       const routeWatch = setInterval(() => {
-        if (routedSessionID() !== id) lifetime.abort();
+        try { if (routedSessionID() !== id) lifetime.abort(); }
+        catch { lifetime.abort(); }
       }, 150);
       try {
         for (;;) {
