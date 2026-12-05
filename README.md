@@ -150,7 +150,7 @@ npm pack --dry-run
 node bin/opencode-queue-manager.mjs doctor
 ```
 
-The `prepack` hook builds and performs a syntax check of the bundle. The npm package contains the two OpenCode plugin entries and the standalone installer binary. Read [CONTRIBUTING](CONTRIBUTING.md) and [platform adapters](docs/en/platform-adapters.md) before contributing.
+The `verify` and `prepack` commands build and perform syntax checks only; the npm test entrypoint has been retired. Neither source inspection nor a syntax check verifies actual Desktop/TUI runtime behavior. The npm package contains the two OpenCode plugin entries and the standalone installer binary. Read [CONTRIBUTING](CONTRIBUTING.md) and [platform adapters](docs/en/platform-adapters.md) before contributing.
 
 **npm publishing is manual.** A maintainer may explicitly dispatch the [release workflow](.github/workflows/publish-npm.yml) on `main`. Pushes and pull requests do not trigger CI or publication. OIDC release configuration is unchanged. See [release details](docs/en/releasing.md).
 
@@ -298,3 +298,5 @@ Unreleased native inbox presentation: validated responses are detached snapshots
 Unreleased installer follow-up: the native CLI list parser follows OpenCode 2.4.4's `ID VERSION SOURCE` table and matches the exact package source or its pinned spec. `cliListed` reports the observed listing, `cliInventory` distinguishes recognized and unavailable output, and `registrationStatus` distinguishes observed, disabled-in-config, unknown and not-observed states. A positive registration is not proof of GUI/TUI activation. An incomplete version probe no longer silently switches automatic install/uninstall to file mode; use explicit `--method config` for Desktop-only registration. `--json` failures also return a JSON object with a nonzero exit code.
 
 Unreleased installer follow-up: a CLI version probe that exits unsuccessfully no longer silently authorizes a config-mode edit. On Windows, a failed `opencode --version` checks executable discovery before treating the CLI as absent. Explicit `--method config` remains available for Desktop-only use. File-mode inspection distinguishes disappearance during a read from initial absence and reads only the observed size plus one byte; POSIX uses a nonblocking, no-follow open where supported.
+
+Unreleased draft confirmation: repeated-message and file-import actions retain the original draft snapshot through their dialog/read boundaries. If another editor changes the list or a receipt appears, the stale action must be opened again. Desktop and TUI do not append to a changed list using a previously confirmed snapshot.

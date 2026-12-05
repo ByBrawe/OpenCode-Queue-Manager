@@ -11,7 +11,7 @@ No manual `npm publish` is required. GitHub Actions `.github/workflows/publish-n
 ## Publishing rules
 
 1. A maintainer manually dispatches the publish workflow on `main`.
-2. GitHub Actions installs dependencies, builds and tests the package with `npm run verify`. Failure stops publication.
+2. The manually dispatched workflow installs dependencies, builds and syntax-checks the package. The npm test entrypoint has been retired; these checks do not establish runtime compatibility. Failure stops publication.
 3. The release helper queries the npm registry. Network errors stop publication rather than guessing.
 4. If the current Git SHA was already published, it is **not published again**.
 5. The source version is used when newer than npm's latest version (e.g. `0.3.0` after `0.2.x`). Otherwise, npm's latest stable patch version is increased automatically (e.g. `0.3.0` → `0.3.1`). Major/minor releases require setting the source version deliberately.
@@ -30,4 +30,4 @@ Publishing a new npm version does **not** force an update on users' computers. O
 opencode plugin update @bybrawe/opencode-queue-manager
 ```
 
-Do not advertise Desktop as production-tested without a real OpenCode v2 Desktop integration run; current automated tests use mocks.
+Do not advertise Desktop as production-tested without separate evidence from a real OpenCode v2 Desktop host. The remaining manual workflow is not an automatic test runner.

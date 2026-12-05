@@ -202,6 +202,7 @@ export default Plugin.define({
     }
 
     async function createRepeated(id: string) {
+      const expected=entries(id);
       const choice = await choose("Repeat count", [
         ...[10, 25, 50, 100, 200].map((n) => ({ title: String(n), value: String(n) })),
         { title: "Custom (1-500)", value: "custom" },
@@ -230,7 +231,8 @@ export default Plugin.define({
         label: { confirm: "Stage", cancel: "Cancel" },
       });
       if (!confirmed || sessionID()!==id) return;
-      await storeEntries(id, [...entries(id), ...repeatMessage(text, count)]);
+      await storeEntries(id, [...expected, ...repeatMessage(text, count)],expected);
+      if(sessionID()!==id)return;
       message("Draft ready", `${count} items added. Use 'Publish drafts' to send them to the native queue.`);
     }
 
@@ -295,9 +297,11 @@ export default Plugin.define({
     }
 
     async function addOne(id: string) {
+      const expected=entries(id);
       const value = await getText("Add one draft message", "Your prompt");
       if (!value || sessionID()!==id) return;
-      await storeEntries(id, [...entries(id), value]);
+      await storeEntries(id, [...expected, value],expected);
+      if(sessionID()!==id)return;
       message("Added", "Message appended to the draft list.");
     }
 

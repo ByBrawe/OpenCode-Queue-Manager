@@ -2280,8 +2280,9 @@ function QueueView(ctx, props) {
     } finally { live = false; }
     if (!applied) throw new Error(t("error.draftsChanged"));
   };
-  const save = (rows) => {
-    const ref=scopeRef(),store=draftStore(),previous=current();
+  const save = (rows, ref=scopeRef(), previous=current()) => {
+    assertDraftScope(ref,previous);
+    const store=draftStore();
     const bounded = limitDrafts(rows,previous,t);
     // Take a detached expected value: the host owns its store snapshot.
     const expected=[...bounded];
@@ -2433,6 +2434,8 @@ function QueueView(ctx, props) {
     if (busy() || !sameSession(ref)) return;
     setBusy(true);
     try {
+      const snapshot=current();
+      if(admission())throw new Error(t("error.admissionPending"));
       const n = assertRepeat(count.value, t);
       const text = content.value.trim();
       if (!text) throw new Error(t("error.messageEmpty"));
@@ -2441,19 +2444,19 @@ function QueueView(ctx, props) {
         description: `${n} × “${summary(text, 70)}”. ${t("stageSafety")}`,
         confirm: t("addDraft"),
       });
-      if (!ok) return;
-      assertDraftScope(ref);
-      save([...current(), ...Array(n).fill(text)]);
+      if (ok!==true) return;
+      assertDraftScope(ref,snapshot);
+      save([...snapshot, ...Array(n).fill(text)],ref,snapshot);
       if(!sameSession(ref))return;
       clearSelection();
       notice(`${n} ${t("draftWord")} ✓`);
     } catch (err) { if (sameSession(ref)) error(err); }
     finally { if(sameSession(ref))setBusy(false); }
   }
-  function stageLines(raw,ref) {
+  function stageLines(raw,ref,snapshot=current()) {
     const rows=parseLines(raw,t);
-    assertDraftScope(ref);
-    save([...current(),...rows]);
+    assertDraftScope(ref,snapshot);
+    save([...snapshot,...rows],ref,snapshot);
     if(!sameSession(ref))return;
     clearSelection();
     notice(`${rows.length} ${t("draftWord")} ✓`);
@@ -2485,7 +2488,7 @@ function QueueView(ctx, props) {
       try {raw=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}
       catch {throw Error(t("error.importEncoding"));}
       assertDraftScope(ref,snapshot);
-      stageLines(raw,ref);
+      stageLines(raw,ref,snapshot);
     }
     catch (err) { if (sameSession(ref)) error(err); }
     finally { clearTimeout(timeout);operationControllers.delete(controller);if(sameSession(ref))setBusy(false); }
