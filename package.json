@@ -52,7 +52,7 @@
   },
   "scripts": {
     "build": "node scripts/build-gui.mjs",
-    "check": "node --check dist/gui-experimental.cjs && node --check src/gui-experimental.mjs && node --check src/queue-core.mjs && node --check src/installer/jsonc-config.mjs && node --check src/installer/cli.mjs && node --check bin/opencode-queue-manager.mjs && node --check scripts/prepare-npm-release.mjs && node --check src/release/version.mjs && node --check src/i18n/index.mjs && node --check src/i18n/labels.mjs && node --check src/i18n/details.mjs",
+    "check": "node --check dist/gui-experimental.cjs && node --check src/gui-experimental.mjs && node --check src/queue-core.mjs && node --check src/installer/jsonc-config.mjs && node --check src/installer/cli.mjs && node --check bin/opencode-queue-manager.mjs && node --check scripts/prepare-npm-release.mjs && node --check src/release/version.mjs && node --check src/i18n/index.mjs && node --check src/i18n/labels.mjs && node --check src/i18n/details.mjs && node --check scripts/build-gui-offline.mjs && node --check scripts/build-gui.mjs && node --check src/draft-order.mjs && node --check src/index.mjs && node --check src/platforms/registry.mjs && node --check vite.config.mjs",
     "verify": "npm run build && npm run check",
     "prepack": "npm run build && npm run check"
   },
