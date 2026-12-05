@@ -16,11 +16,13 @@ jobs:
     name: Build, version, publish to npm
     if: github.repository == 'ByBrawe/OpenCode-Queue-Manager' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: npm
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: true
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
