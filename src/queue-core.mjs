@@ -54,7 +54,8 @@ export function draftPayloadFits(next, previous = []) {
 
 export function sameAdmissionReceipt(a,b) {
   if (a == null || b == null) return a == null && b == null;
-  return a.id===b.id && a.sessionID===b.sessionID && a.text===b.text;
+  return validQueueAdmission(a) && validQueueAdmission(b) &&
+    a.id===b.id && a.sessionID===b.sessionID && a.text===b.text;
 }
 
 export function normalizeCount(value, max = MAX_BATCH) {
@@ -152,12 +153,14 @@ export async function awaitQueueRequest(signal, request) {
   });
   signal.addEventListener("abort",onAbort,{once:true});
   try {
-    return await Promise.race([
+    const response=await Promise.race([
       Promise.resolve().then(() => {
         if (signal.aborted) throw new Error("Native request cancelled or timed out; inspect current state.");
         return request();
       }), aborted,
     ]);
+    if (signal.aborted) throw new Error("Native request cancelled or timed out; inspect current state.");
+    return response;
   } finally {
     signal.removeEventListener("abort",onAbort);
   }
@@ -185,6 +188,10 @@ export function assertNativeInbox(response, sessionID) {
 // Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
 export function isCancelableUserPrompt(item) {
   if (item?.type !== "user" || item.delivery !== "queue") return false;
+  if (typeof item.id !== "string" || !item.id || typeof item.sessionID !== "string" || !item.sessionID) return false;
+  // Older/reconstructed native payloads may omit plugin metadata. Known
+  // dedicated Goal/Loop admission ID namespaces are also protected.
+  if (/^msg_(?:loop|goal)(?:_|$)/i.test(item.id)) return false;
   if (typeof item.payload?.text !== "string") return false;
   const metadata = item.payload.metadata;
   if (metadata != null && (typeof metadata !== "object" || Array.isArray(metadata))) return false;
@@ -278,10 +285,18 @@ export function newQueueMessageID() {
   const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
   return "msg_"+time+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
 }
+function validQueueAdmission(receipt) {
+  return !!receipt && typeof receipt==="object" && !Array.isArray(receipt) &&
+    typeof receipt.sessionID==="string" && !!receipt.sessionID.trim() &&
+    typeof receipt.text==="string" && !!receipt.text.trim() &&
+    typeof receipt.id==="string" && /^msg_[0-9a-f]{44,48}$/.test(receipt.id);
+}
 export function reserveQueueMessage(existing, sessionID, text) {
+  if (typeof sessionID!=="string" || !sessionID.trim() || typeof text!=="string" || !text.trim()) {
+    throw new Error("A valid session and nonblank draft are required before reserving a message.");
+  }
   if (existing !== undefined && existing !== null) {
-    if (existing.sessionID !== sessionID || existing.text !== text ||
-        typeof existing.id !== "string" || !/^msg_[0-9a-f]{44,48}$/.test(existing.id)) {
+    if (!validQueueAdmission(existing) || existing.sessionID !== sessionID || existing.text !== text) {
       throw new Error("Unresolved queue admission does not match the first draft. Review native history before changing drafts.");
     }
     return {id:existing.id,sessionID,text};
@@ -298,9 +313,10 @@ export function assertNativeMutationResponse(response) {
 export function matchesQueueAdmission(response, reservation) {
   assertNativeMutationResponse(response);
   const item=response?.data??response;
-  return item?.id===reservation.id && item.sessionID===reservation.sessionID && item.type==="user" &&
-    item.delivery==="queue" && item.payload?.text===reservation.text &&
-    item.payload?.metadata?.opencode_queue_manager_admission===reservation.id;
+  return validQueueAdmission(reservation) && isCancelableUserPrompt(item) &&
+    item.id===reservation.id && item.sessionID===reservation.sessionID &&
+    item.payload.text===reservation.text &&
+    item.payload.metadata?.opencode_queue_manager_admission===reservation.id;
 }
 
 /** Resolve an uncertain previous send without initiating new model work. The
@@ -309,9 +325,7 @@ export function matchesQueueAdmission(response, reservation) {
  * another admission in that case.
  */
 export async function findQueueAdmission(client, reservation, options = {}) {
-  if (!reservation || typeof reservation.sessionID !== "string" || !reservation.sessionID ||
-      typeof reservation.text !== "string" || !reservation.text.trim() ||
-      typeof reservation.id !== "string" || !/^msg_[0-9a-f]{44,48}$/.test(reservation.id)) {
+  if (!validQueueAdmission(reservation)) {
     throw new Error("Invalid saved queue admission receipt; no native lookup was performed.");
   }
   // Keep one immutable lookup identity even if a caller updates its own
