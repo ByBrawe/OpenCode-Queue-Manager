@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { defaultConfigPath, changeConfigFile, PACKAGE, parseConfig, isEnabledManagedEntry, isManagedEntry, readConfigText } from './jsonc-config.mjs';
+import { defaultConfigPath, changeConfigFile, PACKAGE, parseConfig, isEnabledManagedEntry, isManagedEntry, readConfigText, inspectConfigEditLease } from './jsonc-config.mjs';
 import { platforms, findPlatform } from '../platforms/registry.mjs';
 
 export const USAGE = `OpenCode Queue Manager - installation and maintenance
@@ -157,6 +157,8 @@ export async function execute(argv, deps = {}) {
       }
     }
     const configured = configConfigured || cliConfigured === true;
+    const configLock=await (deps.inspectConfigLock??inspectConfigEditLease)(configPath);
+    const lockNeedsReview=configLock.state!=='not-observed';
     return {
       platform: 'opencode',
       cliFound,
@@ -164,13 +166,14 @@ export async function execute(argv, deps = {}) {
       cliV2,
       configPath,
       configDetails,
+      configLock,
       configAmbiguous: !options.config && configFiles.length > 1,
       configured,
       configConfigured,
       configDisabled,
       cliConfigured,
       configError,
-      nextStep: configError ? 'Review the invalid or unreadable config before installing or uninstalling; no file was changed.' : !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
+      nextStep: lockNeedsReview ? 'Inspect the recorded Queue Manager config lock before using file-mode install/uninstall. Doctor does not remove locks.' : configError ? 'Review the invalid or unreadable config before installing or uninstalling; no file was changed.' : !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
     };
   }
   if (command === 'install-opencode' || command === 'uninstall-opencode') {

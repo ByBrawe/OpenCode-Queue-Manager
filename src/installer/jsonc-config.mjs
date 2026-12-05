@@ -1,4 +1,4 @@
-import { readFile, mkdir, rename, rm, lstat, open, link } from 'node:fs/promises';
+import { mkdir, rename, rm, lstat, open, link } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -276,14 +276,58 @@ function stripJsoncCommentsOnly(text) {
 
 // Reject malformed UTF-8 instead of replacing bytes with U+FFFD and then
 // rewriting unrelated settings. Preserve a leading Windows UTF-8 BOM.
-export async function readConfigText(file) {
+async function readBoundedRegularFile(file, maximum) {
   const info=await lstat(file);
-  if (!info.isFile() || info.isSymbolicLink()) throw new Error('Config is not a regular file; edit the real file explicitly');
-  if (info.size>16*1024*1024) throw new Error('OpenCode config exceeds 16 MiB; inspect it manually');
-  const bytes = await readFile(file);
-  if (bytes.byteLength>16*1024*1024) throw new Error('OpenCode config exceeds 16 MiB; inspect it manually');
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error('Not a regular file: '+file);
+  if (info.size>maximum) throw new Error('File exceeds '+maximum+' bytes: '+file);
+  const handle=await open(file,'r');
+  try {
+    const opened=await handle.stat();
+    if (!opened.isFile() || opened.size>maximum) throw new Error('File is not a regular bounded file: '+file);
+    const bytes=Buffer.allocUnsafe(maximum+1);
+    let offset=0;
+    while(offset<bytes.length){
+      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(offset>maximum)throw new Error('File grew beyond '+maximum+' bytes: '+file);
+    return bytes.subarray(0,offset);
+  } finally {await handle.close();}
+}
+
+export async function readConfigText(file) {
+  const bytes=await readBoundedRegularFile(file,16*1024*1024);
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw new Error('OpenCode config is not valid UTF-8; repair its encoding before using the installer'); }
+}
+
+function configLockPath(directory) {
+  return join(directory,'.opencode-queue-manager-config.lock');
+}
+
+/** Doctor only observes the cooperative installer lock; it never claims,
+ * repairs, deletes or grants permission based on a PID observation. */
+export async function inspectConfigEditLease(configPath) {
+  const file=configLockPath(dirname(configPath));
+  let timer;
+  try {
+    const raw=await Promise.race([
+      readBoundedRegularFile(file,4096),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Config lock read timed out')),3000);}),
+    ]);
+    const owner=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+    if (!owner || Array.isArray(owner) || owner.version!==1 ||
+        !Number.isSafeInteger(owner.pid) || owner.pid<1 || owner.pid>2147483647 ||
+        typeof owner.token!=='string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token) ||
+        !Number.isFinite(owner.createdAt) || owner.createdAt<=0 || owner.createdAt>8.64e15) {
+      return {state:'invalid',file,detail:'Invalid lock owner metadata. No lock was removed.'};
+    }
+    return {state:'recorded',file,pid:owner.pid,createdAt:new Date(owner.createdAt).toISOString(),detail:'Owner liveness is unverified. Inspect before editing.'};
+  } catch(error) {
+    if(error.code==='ENOENT')return {state:'not-observed',file};
+    return {state:'unavailable',file,detail:'Lock metadata could not be read safely: '+String(error?.message||error).slice(0,300)};
+  } finally {clearTimeout(timer);}
 }
 
 async function writeDurableBackup(file, text) {
@@ -298,7 +342,7 @@ async function writeDurableBackup(file, text) {
 // claim cooperation from the host CLI or an external editor; the content
 // comparison below remains necessary. A stale lock is review-only.
 async function acquireConfigEditLease(directory) {
-  const file=join(directory,'.opencode-queue-manager-config.lock');
+  const file=configLockPath(directory);
   const owner=JSON.stringify({version:1,pid:process.pid,token:randomUUID(),createdAt:Date.now()})+'\n';
   let handle;
   try { handle=await open(file,'wx',0o600); }
@@ -312,8 +356,7 @@ async function acquireConfigEditLease(directory) {
     throw new Error('Config edit lock could not be published; inspect '+file,{cause:error});
   } finally { await handle.close(); }
   return async()=>{
-    const info=await lstat(file);
-    if (!info.isFile() || info.isSymbolicLink() || info.size>4096 || await readFile(file,'utf8')!==owner) {
+    if ((await readBoundedRegularFile(file,4096)).toString('utf8')!==owner) {
       throw new Error('Config edit lock changed; it was not removed: '+file);
     }
     await rm(file);
