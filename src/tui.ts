@@ -42,7 +42,7 @@ const PAGE_SIZE = 50;
 export default Plugin.define({
   id: "queue.manager.tui",
   setup(ctx) {
-    const [drafts, updateDrafts] = ctx.storage.store("queue-manager.drafts.v1", {
+    const [drafts, rawUpdateDrafts] = ctx.storage.store("queue-manager.drafts.v1", {
       initial: { sessions: {}, admissions: {} } as DraftState,
     });
 
@@ -59,11 +59,47 @@ export default Plugin.define({
       return route?.type === "session" ? route.sessionID : undefined;
     }
 
-    function entries(id: string): string[] {
-      const sessions=drafts.sessions;
-      if (!sessions || typeof sessions!=="object" || Array.isArray(sessions)) throw new Error("Draft storage is unavailable or invalid.");
-      // An absent key is empty; an existing malformed value is not.
+    function checkedRows(state: DraftState, id: string): string[] {
+      const invalid = () => new Error("Draft or admission storage is unavailable or invalid; saved data was not changed.");
+      if (!id || id in Object.prototype || !state || typeof state !== "object" || Array.isArray(state)) throw invalid();
+      const sessions=state.sessions;
+      if (!sessions || typeof sessions!=="object" || Array.isArray(sessions)) throw invalid();
+      const admissions=state.admissions;
+      // An old store may omit admissions. A malformed map or present receipt
+      // is not an empty reservation; preserve it for manual inspection.
+      if (admissions !== undefined) {
+        if (!admissions || typeof admissions!=="object" || Array.isArray(admissions)) throw invalid();
+        if (Object.prototype.hasOwnProperty.call(admissions,id)) {
+          const receipt=admissions[id];
+          if (!receipt || typeof receipt!=="object" || Array.isArray(receipt) ||
+              typeof receipt.id!=="string" || typeof receipt.sessionID!=="string" || typeof receipt.text!=="string") throw invalid();
+        }
+      }
       return snapshotDraftRows(Object.prototype.hasOwnProperty.call(sessions,id)?sessions[id]:[]);
+    }
+
+    function entries(id: string): string[] {
+      return checkedRows(drafts,id);
+    }
+
+    // Some storage implementations may defer their callback while hydrating.
+    // A callback that escaped this awaited operation must not edit a later
+    // session or commit an old admission after the caller reported failure.
+    async function updateDrafts(mutate: (state: DraftState) => void) {
+      const id=sessionID();
+      if (!id) throw new Error("Session changed; draft update cancelled.");
+      checkedRows(drafts,id);
+      let active=true, applied=false;
+      try {
+        await rawUpdateDrafts(state=>{
+          if (!active || applied) return;
+          if (sessionID()!==id) throw new Error("Session changed; draft update cancelled.");
+          checkedRows(state,id);
+          mutate(state);
+          applied=true;
+        });
+      } finally { active=false; }
+      if (!applied) throw new Error("Local draft update was not confirmed; reopen the queue before retrying.");
     }
 
     async function storeEntries(id: string, list: string[], expected = entries(id)) {
@@ -258,6 +294,7 @@ export default Plugin.define({
           { title: "Back", value: "back" },
         ]);
         if (!action || action === "back") continue;
+        if (sessionID()!==id) return;
         try {
           if (sessionID()!==id)return;
           if(action==="view"){
@@ -312,7 +349,7 @@ export default Plugin.define({
         message: `Delete ${count} draft entries? Native OpenCode pending prompts are NOT affected.`,
         label: { confirm: "Clear drafts", cancel: "Cancel" },
       });
-      if (ok) await storeEntries(id, [], snapshot);
+      if (ok && sessionID()===id) await storeEntries(id, [], snapshot);
     }
 
     async function publishDrafts(id: string) {
