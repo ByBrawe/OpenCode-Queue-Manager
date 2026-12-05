@@ -383,7 +383,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
   if (await pendingMatch()) return "pending";
   return await historyMatch() ? "delivered" : "missing";
 }
-return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, snapshotDraftRows, sameDraftRows, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, snapshotDraftRows, sameDraftRows, draftPayloadFits, sameAdmissionReceipt, validQueueAdmission, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -1985,7 +1985,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, validQueueAdmission, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2185,9 +2185,7 @@ function QueueView(ctx, props) {
     let rows;
     try { rows=snapshotDraftRows(value.items); } catch { throw invalid(); }
     const receipt=value.admission;
-    if (receipt!==undefined && (!receipt || typeof receipt!=="object" || Array.isArray(receipt) ||
-        typeof receipt.id!=="string" || !receipt.id || typeof receipt.sessionID!=="string" ||
-        !receipt.sessionID || typeof receipt.text!=="string" || !receipt.text.trim())) throw invalid();
+    if (receipt!==undefined && !validQueueAdmission(receipt)) throw invalid();
     return {rows,receipt:receipt===undefined?undefined:{id:receipt.id,sessionID:receipt.sessionID,text:receipt.text}};
   };
   const readDraftState = (store=draftStore()) => {
@@ -2232,7 +2230,7 @@ function QueueView(ctx, props) {
     const ref=scopeRef(),store=draftStore(),receipt=admission()?{...admission()}:undefined,rows=current();
     if(!receipt||!sameSession(ref)||!ref.connected||!store.ready())return;
     if(receipt.sessionID!==ref.id){error(new Error(t("error.sessionChanged")));return;}
-    const sameReceipt=value=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
+    const sameReceipt=value=>sameAdmissionReceipt(value,receipt);
     setBusy(true);
     try {
       const state=await nativeRequest(10000,signal=>findQueueAdmission(ref.client,receipt,{signal}),ref);
@@ -2314,10 +2312,12 @@ function QueueView(ctx, props) {
     const timer=setTimeout(()=>controller.abort(),timeout);
     operationControllers.add(controller);
     try {
-      return await awaitQueueRequest(controller.signal,()=>{
+      const response=await awaitQueueRequest(controller.signal,()=>{
         if(!sameSession(ref))throw new Error(t("error.sessionChanged"));
         return request(controller.signal);
       });
+      if(!sameSession(ref))throw new Error(t("error.sessionChanged"));
+      return response;
     } finally {
       clearTimeout(timer);
       operationControllers.delete(controller);

@@ -13,6 +13,7 @@ import {
   snapshotDraftRows,
   sameDraftRows,
   sameAdmissionReceipt,
+  validQueueAdmission,
   assertNativeInbox,
   assertNativeMutationResponse,
   awaitQueueRequest,
@@ -71,8 +72,7 @@ export default Plugin.define({
         if (!admissions || typeof admissions!=="object" || Array.isArray(admissions)) throw invalid();
         if (Object.prototype.hasOwnProperty.call(admissions,id)) {
           const receipt=admissions[id];
-          if (!receipt || typeof receipt!=="object" || Array.isArray(receipt) ||
-              typeof receipt.id!=="string" || typeof receipt.sessionID!=="string" || typeof receipt.text!=="string") throw invalid();
+          if (!validQueueAdmission(receipt)) throw invalid();
         }
       }
       return snapshotDraftRows(Object.prototype.hasOwnProperty.call(sessions,id)?sessions[id]:[]);
@@ -122,10 +122,12 @@ export default Plugin.define({
 
     async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>, id=sessionID()): Promise<T> {
       const signal=AbortSignal.timeout(timeout);
-      return awaitQueueRequest(signal,()=>{
+      const response=await awaitQueueRequest(signal,()=>{
         if(!id||sessionID()!==id)throw new Error("Session changed before native request.");
         return request(signal);
       });
+      if(!id||sessionID()!==id)throw new Error("Session changed after native request; inspect the original session before retrying.");
+      return response;
     }
 
     async function syncPending(id: string) {
@@ -434,7 +436,7 @@ export default Plugin.define({
       if(!receipt||sessionID()!==id)return;
       if(receipt.sessionID!==id)throw new Error("Receipt belongs to a different session.");
       const rows=entries(id);
-      const same=(value:Admission|undefined)=>value?.id===receipt.id&&value.sessionID===receipt.sessionID&&value.text===receipt.text;
+      const same=(value:Admission|undefined)=>sameAdmissionReceipt(value,receipt);
       const state=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}),id);
       if(sessionID()!==id||!same(drafts.admissions?.[id]))throw new Error("Session or receipt changed.");
       if(state==="missing")return ctx.ui.dialog.alert({title:"Admission not found",message:"The receipt and every draft were kept. No native message was sent."});

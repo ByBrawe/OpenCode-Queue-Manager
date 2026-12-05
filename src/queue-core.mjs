@@ -285,7 +285,7 @@ export function newQueueMessageID() {
   const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
   return "msg_"+time+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
 }
-function validQueueAdmission(receipt) {
+export function validQueueAdmission(receipt) {
   return !!receipt && typeof receipt==="object" && !Array.isArray(receipt) &&
     typeof receipt.sessionID==="string" && !!receipt.sessionID.trim() &&
     typeof receipt.text==="string" && !!receipt.text.trim() &&
