@@ -2,7 +2,9 @@ import { readFile, writeFile, appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
-import { releaseVersionForCommit } from "../src/release/version.mjs";
+import { parseStableVersion, releaseVersionForCommit } from "../src/release/version.mjs";
+
+const git = (...args) => execFileSync("git", args, { encoding: "utf8", timeout: 10000 });
 
 // A successful publish may create a child commit that only synchronizes
 // version and releaseCommit. Do not publish the same source again from it.
@@ -10,8 +12,6 @@ function isPublishedSyncCommit(manifest, latest, sha) {
   if (!latest || manifest.version !== latest.version ||
       manifest.releaseCommit !== latest.releaseCommit ||
       !/^[\da-f]{40}$/i.test(latest.releaseCommit || "")) return false;
-  const git = (...args) => execFileSync("git", args, { encoding: "utf8", timeout: 10000 });
-  if (git("rev-parse", "HEAD").trim() !== sha) throw new Error("Release checkout does not match GITHUB_SHA.");
   // The manual publish workflow checks out two commits. Missing ancestry is
   // an error, not permission to publish a potentially duplicated package.
   const parent = git("rev-parse", "HEAD^").trim();
@@ -32,6 +32,10 @@ async function main() {
     throw new Error("Release is only permitted in the canonical GitHub repository.");
   }
   const sha = process.env.GITHUB_SHA;
+  if (!sha || !/^[\da-f]{40}$/i.test(sha) || git("rev-parse", "HEAD").trim() !== sha) {
+    throw new Error("Release checkout does not match GITHUB_SHA.");
+  }
+  parseStableVersion(manifest.version);
   const endpoint = "https://registry.npmjs.org/" + encodeURIComponent(manifest.name) + "/latest";
   const response = await fetch(endpoint, {
     headers: { accept: "application/json" },
@@ -41,8 +45,11 @@ async function main() {
     throw new Error("Cannot check npm registry (" + response.status + "); not publishing.");
   }
   const latest = response.status === 404 ? null : await response.json();
-  if (latest && latest.name !== manifest.name) {
-    throw new Error("Unexpected package metadata returned by npm registry.");
+  if (response.status !== 404) {
+    if (!latest || typeof latest !== "object" || Array.isArray(latest) || latest.name !== manifest.name) {
+      throw new Error("Unexpected package metadata returned by npm registry.");
+    }
+    parseStableVersion(latest.version);
   }
   const next = releaseVersionForCommit(manifest.version, latest, sha);
   const output = process.env.GITHUB_OUTPUT;
