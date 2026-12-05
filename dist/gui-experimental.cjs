@@ -320,41 +320,54 @@ async function findQueueAdmission(client, reservation, options = {}) {
       typeof reservation.id !== "string" || !/^msg_[0-9a-f]{44,48}$/.test(reservation.id)) {
     throw new Error("Invalid saved queue admission receipt; no native lookup was performed.");
   }
-  const input={sessionID:reservation.sessionID};
-  const pendingMatch = async () => {
+  // Keep one immutable lookup identity even if a caller updates its own
+  // receipt while the asynchronous reads are pending.
+  const saved={sessionID:reservation.sessionID,id:reservation.id,text:reservation.text};
+  const input={sessionID:saved.sessionID};
+  const assertActive=()=>{
     if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
+  };
+  const pendingMatch=async()=>{
+    assertActive();
     const pending=await client.session.inbox.list(input,options);
-    const items=assertNativeInbox(pending,reservation.sessionID);
-    const queued=items.find(item=>item?.id===reservation.id);
+    assertActive();
+    const items=assertNativeInbox(pending,saved.sessionID);
+    const queued=items.find(item=>item?.id===saved.id);
     if (!queued) return false;
-    if (!matchesQueueAdmission(queued,reservation)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
+    if (!matchesQueueAdmission(queued,saved)) throw new Error("Reserved ID belongs to an unexpected inbox item.");
+    return true;
+  };
+  const isExactMissing=failure=>failure?._tag==="MessageNotFoundError" &&
+    failure.sessionID===saved.sessionID && failure.messageID===saved.id;
+  const historyMatch=async()=>{
+    assertActive();
+    let response;
+    try {
+      response=await client.session.message.get({...input,messageID:saved.id},options);
+    } catch(error) {
+      assertActive();
+      if (isExactMissing(error?.data??error)) return false;
+      throw error;
+    }
+    assertActive();
+    const failure=response?.error?.data??response?.error??response?.data?.error?.data??response?.data?.error;
+    if (isExactMissing(failure)) return false;
+    assertNativeMutationResponse(response);
+    const message=response?.data??response;
+    if (message?.id!==saved.id || (message.sessionID!==undefined && message.sessionID!==saved.sessionID) ||
+        message.type!=="user" || message.text!==saved.text ||
+        message.metadata?.opencode_queue_manager_admission!==saved.id) {
+      throw new Error("Reserved ID belongs to an unexpected delivered message.");
+    }
     return true;
   };
   if (await pendingMatch()) return "pending";
-  if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
-  try {
-    const response=await client.session.message.get({...input,messageID:reservation.id},options);
-    const failure=response?.error?.data??response?.error??response?.data?.error?.data??response?.data?.error;
-    if (failure?._tag==="MessageNotFoundError" && failure.sessionID===reservation.sessionID &&
-        failure.messageID===reservation.id) return await pendingMatch() ? "pending" : "missing";
-    assertNativeMutationResponse(response);
-    const message=response?.data??response;
-    if (message?.id!==reservation.id || (message.sessionID!==undefined && message.sessionID!==reservation.sessionID) ||
-        message.type!=="user" || message.text!==reservation.text ||
-        message.metadata?.opencode_queue_manager_admission!==reservation.id) {
-      throw new Error("Reserved ID belongs to an unexpected delivered message.");
-    }
-    return "delivered";
-  } catch (error) {
-    const data=error?.data??error;
-    if (data?._tag==="MessageNotFoundError" && data.sessionID===reservation.sessionID &&
-        data.messageID===reservation.id) {
-      // Admission or delivery may race the first read. An explicit missing
-      // history response alone is not enough to rule out a newly queued item.
-      return await pendingMatch() ? "pending" : "missing";
-    }
-    throw error;
-  }
+  if (await historyMatch()) return "delivered";
+  // Delivery may move an item from the inbox into history between reads.
+  // Recheck both surfaces, not just the inbox, before reporting missing.
+  // Even this bounded observation is NOT proof of historical non-execution.
+  if (await pendingMatch()) return "pending";
+  return await historyMatch() ? "delivered" : "missing";
 }
 return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, snapshotDraftRows, sameDraftRows, draftPayloadFits, sameAdmissionReceipt, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
 })();
