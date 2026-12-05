@@ -5,7 +5,7 @@
  */
 import { Plugin } from "@opencode/plugin/tui";
 import { open, stat } from "node:fs/promises";
-import type { Stats } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { resolve } from "node:path";
 import {
   MAX_BATCH,
@@ -242,15 +242,18 @@ export default Plugin.define({
       assertActive();
       if (!initial.isFile()) throw new Error("Choose a regular text file.");
       if (initial.size > MAX_IMPORT_BYTES) throw new Error("Import exceeds the 4 MiB size limit.");
-      const handle = await open(filename,"r");
+      // Nonblocking open on POSIX also avoids hanging on a path replaced
+      // with a FIFO between stat and open. Verify the opened identity below.
+      const flags=constants.O_RDONLY | (process.platform==="win32" ? 0 : constants.O_NONBLOCK || 0);
+      const handle = await open(filename,flags);
       try {
         assertActive();
         const info=await handle.stat();
         if(!info.isFile()||info.size>MAX_IMPORT_BYTES)throw new Error("Choose a regular text file no larger than 4 MiB.");
         if(!sameFile(initial,info))throw new Error("Import file changed during open; choose it again.");
         assertActive();
-        // The file can grow after stat; never read more than the cap plus one.
-        const bytes=Buffer.allocUnsafe(MAX_IMPORT_BYTES+1);
+        // Allocate only the observed size plus one byte to detect growth.
+        const bytes=Buffer.allocUnsafe(info.size+1);
         let offset=0;
         while(offset<bytes.length){
           assertActive();
@@ -276,13 +279,14 @@ export default Plugin.define({
         const content = await boundedManagerRequest(15000,signal=>readImportFile(path,signal));
         if(sessionID()!==id)return;
         const lines = parseMessageLines(content);
+        const expected=entries(id);
         const ok = await confirmDialog({
           title: "Import message list",
           message: `Stage ${lines.length} messages from ${path}?`,
           label: { confirm: "Import", cancel: "Cancel" },
         });
         if (!ok || sessionID()!==id) return;
-        await storeEntries(id, [...entries(id), ...lines]);
+        await storeEntries(id, [...expected, ...lines],expected);
         if(sessionID()!==id)return;
         message("Imported", `${lines.length} messages staged. Nothing has been submitted to OpenCode yet.`);
       } catch (error) {

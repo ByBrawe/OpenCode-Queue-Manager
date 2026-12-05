@@ -421,14 +421,15 @@ function QueueView(ctx, props) {
     catch (err) { if (sameSession(ref)) error(err); }
     finally { if(sameSession(ref))setBusy(false); }
   }
-  async function runFile(file) {
-    const ref = scopeRef();
+  async function runFile(file, ref) {
     if (!file || busy() || !sameSession(ref)) return;
     setBusy(true);
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),15000);
     operationControllers.add(controller);
     try {
+      const snapshot=current();
+      if(admission())throw Error(t("error.admissionPending"));
       if(file.size>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
       // Keep the scope locked while reading. A second file or publish
       // cannot overtake this import, and a stale read cannot stage drafts.
@@ -439,6 +440,7 @@ function QueueView(ctx, props) {
       let raw;
       try {raw=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}
       catch {throw Error(t("error.importEncoding"));}
+      assertDraftScope(ref,snapshot);
       stageLines(raw,ref);
     }
     catch (err) { if (sameSession(ref)) error(err); }
@@ -760,7 +762,36 @@ function QueueView(ctx, props) {
   pasteActions.append(langButton("addLines", () => { void addLines(pasted.value); }));
   const fileInput = input("file", "", ""); fileInput.accept = ".txt,text/plain"; fileInput.setAttribute("aria-label", "TXT dosyası seç");
   localize(fileInput, "file", "ariaLabel");
-  fileInput.addEventListener("change", () => { void runFile(fileInput.files?.[0]); fileInput.value = ""; });
+  // A native file chooser may outlive the route that opened it. Capture
+  // scope at activation, not when a late change event returns its file.
+  let filePickerOwner;
+  fileInput.addEventListener("click",event=>{
+    const ref=scopeRef();
+    if(fileInput.disabled||busy()||!sameSession(ref)) {
+      filePickerOwner=undefined;
+      event.preventDefault();
+      return;
+    }
+    filePickerOwner=ref;
+  });
+  fileInput.addEventListener("cancel",()=>{filePickerOwner=undefined;});
+  fileInput.addEventListener("change",()=>{
+    const ref=filePickerOwner;
+    filePickerOwner=undefined;
+    const file=fileInput.files?.[0];
+    fileInput.value="";
+    if(sameSession(ref))void runFile(file,ref);
+  });
+  fileInput.addEventListener("dragover",event=>event.preventDefault());
+  fileInput.addEventListener("drop",event=>{
+    event.preventDefault();
+    const ref=scopeRef();
+    if(fileInput.disabled||busy()||!sameSession(ref))return;
+    filePickerOwner=undefined;
+    const files=event.dataTransfer?.files;
+    if(files?.length!==1)return;
+    void runFile(files[0],ref);
+  });
   pasteActions.append(fileInput); pasteSection.append(pasteActions);
 
   const listSection = element("div", "oqm-section");
@@ -895,6 +926,7 @@ function QueueView(ctx, props) {
     const draftLocked=unavailable||!!snapshot?.receipt||busy();
     repeatSection.inert=draftLocked;
     pasteSection.inert=draftLocked;
+    fileInput.disabled=draftLocked;
     tools.inert=draftLocked;
     selectTools.inert=draftLocked;
     // Index selections must not survive an externally replaced/reordered list.
@@ -1026,6 +1058,8 @@ function QueueView(ctx, props) {
   });
   createEffect(() => {
     scopeEpoch++;
+    filePickerOwner=undefined;
+    fileInput.value="";
     abortOperations();
     inboxController?.abort(); inboxController = undefined;
     const ref = scopeRef();
