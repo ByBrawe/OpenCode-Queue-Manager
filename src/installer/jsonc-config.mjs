@@ -6,9 +6,10 @@ import { randomUUID } from 'node:crypto';
 
 export const PACKAGE = '@bybrawe/opencode-queue-manager';
 
-/** OpenCode v2 uses ~/.config/opencode/opencode.jsonc for desktop/server plugins. */
+/** Match OpenCode v2 global config directory selection for file-mode operations. */
 export function defaultConfigPath({ home = homedir(), env = process.env } = {}) {
-  return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'opencode.jsonc');
+  const directory = env.OPENCODE_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode');
+  return join(directory, 'opencode.jsonc');
 }
 
 /** Replace JSONC comments with spaces, preserving all offsets for precise editing. */

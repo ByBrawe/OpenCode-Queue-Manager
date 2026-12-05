@@ -79,6 +79,8 @@ npx @bybrawe/opencode-queue-manager uninstall-opencode --yes
 
 Add the package to your **global** `~/.config/opencode/opencode.jsonc` (Windows: `%USERPROFILE%\.config\opencode\opencode.jsonc`) without overwriting existing options:
 
+For current main's file-mode installer and `doctor`, the global directory follows `OPENCODE_CONFIG_DIR`, then `XDG_CONFIG_HOME/opencode`, then the default home directory. The correction is unreleased. Use `--config PATH` to explicitly select a different file (including a project-specific `OPENCODE_CONFIG`); automatic file mode does not silently edit that override. The native CLI path remains host-owned.
+
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
