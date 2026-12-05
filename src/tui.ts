@@ -401,7 +401,7 @@ export default Plugin.define({
             found=result!=="missing";
             if(!found){
               const retry=await ctx.ui.dialog.confirm({title:"Reserved message is absent",message:reserved.id+"\nThe previous message may have been cancelled/deleted or never admitted. Sending again may start model work. Retry only if intended.",label:{confirm:"Retry",cancel:"Keep reservation"}});
-              if(!retry)return;
+              if(!retry){await syncPending(id,false);return;}
               if(sessionID()!==id||!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or session changed.");
               found=(await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}),id))!=="missing";
             }
@@ -426,8 +426,13 @@ export default Plugin.define({
           accepted++;
         }
       } catch(error) {
-        if(sessionID()===id){message("Partial publish",`${confirmed} native admissions confirmed; ${accepted} local drafts reconciled. Review native inbox/history before retry.`);
-        await reportError(error);}
+        if(sessionID()===id){
+          message("Partial publish",`${confirmed} native admissions confirmed; ${accepted} local drafts reconciled. Review native inbox/history before retry.`);
+          // The host may have admitted a message even when the reply or local
+          // checkpoint failed. Refresh presentation without retrying mutations.
+          await syncPending(id,false);
+          if(sessionID()===id)await reportError(error);
+        }
         return;
       }
       await syncPending(id);

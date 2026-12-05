@@ -27,7 +27,7 @@ export function sameDraftRows(expected, actual) {
  */
 export function draftPayloadFits(next, previous = []) {
   if (!Array.isArray(next) || !Array.isArray(previous) ||
-      next.some(text=>typeof text!=="string") || previous.some(text=>typeof text!=="string")) return false;
+      Array.from(next).some(text=>typeof text!=="string") || Array.from(previous).some(text=>typeof text!=="string")) return false;
   const encoder = new TextEncoder();
   const sizes = new Map();
   let bytes = 0;

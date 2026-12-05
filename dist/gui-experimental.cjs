@@ -33,7 +33,7 @@ function sameDraftRows(expected, actual) {
  */
 function draftPayloadFits(next, previous = []) {
   if (!Array.isArray(next) || !Array.isArray(previous) ||
-      next.some(text=>typeof text!=="string") || previous.some(text=>typeof text!=="string")) return false;
+      Array.from(next).some(text=>typeof text!=="string") || Array.from(previous).some(text=>typeof text!=="string")) return false;
   const encoder = new TextEncoder();
   const sizes = new Map();
   let bytes = 0;
@@ -2226,7 +2226,7 @@ function QueueView(ctx, props) {
     let live = true;
     try {
       store.update((draft) => {
-        if (!live || !sameSession(ref)) return;
+        if (!live || applied || !sameSession(ref)) return;
         const snapshot=validateDraftValue(draft);
         if (!sameRows(expected,snapshot.rows)) return;
         mutate(draft);

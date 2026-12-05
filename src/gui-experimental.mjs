@@ -227,7 +227,7 @@ function QueueView(ctx, props) {
     let live = true;
     try {
       store.update((draft) => {
-        if (!live || !sameSession(ref)) return;
+        if (!live || applied || !sameSession(ref)) return;
         const snapshot=validateDraftValue(draft);
         if (!sameRows(expected,snapshot.rows)) return;
         mutate(draft);
