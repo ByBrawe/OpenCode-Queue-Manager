@@ -50,6 +50,8 @@ npx @bybrawe/opencode-queue-manager uninstall
 
 **Note:** `npm install @bybrawe/opencode-queue-manager` downloads the npm package into the current folder but does **not** register it with OpenCode. Run `npx @bybrawe/opencode-queue-manager@latest install` (or `opencode plugin add @bybrawe/opencode-queue-manager`), then `doctor`. Windows OpenCode CLI versions such as `opencode v2.0.22` are recognized. The installer does not require globally installing the package.
 
+Config-mode installation refuses a legacy-only V1 `plugin` array rather than silently mixing configuration dialects. Use the official OpenCode v2 CLI or migrate the configuration to `plugins` first. Invalid UTF-8 config files are not rewritten; existing UTF-8 BOMs are preserved. Backups are synced before replacing the existing configuration.
+
 For Desktop-only installations with no `opencode` command on `PATH`:
 
 ```sh

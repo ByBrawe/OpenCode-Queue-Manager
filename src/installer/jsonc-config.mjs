@@ -1,4 +1,4 @@
-import { readFile, mkdir, writeFile, rename, rm, lstat, open, link } from 'node:fs/promises';
+import { readFile, mkdir, rename, rm, lstat, open, link } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -205,6 +205,11 @@ export function planConfigChange(source, action) {
   if (action !== 'install' && action !== 'uninstall') throw new Error('Unknown config action');
   const original = source.trim() ? source : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
   const data = parseConfig(original);
+  // Queue Manager requires native V2. A legacy-only file is not proof of a
+  // migrated host; never silently introduce the second config dialect.
+  if (action === 'install' && Object.hasOwn(data, 'plugin') && !Object.hasOwn(data, 'plugins')) {
+    throw new Error('Legacy V1 plugin config detected. Queue Manager requires OpenCode v2. Migrate the config to the native plugins array or use the official V2 CLI. No configuration was changed.');
+  }
   const before = data.plugins ?? [];
   const clean = stripJsonc(original);
   const { rootStart, rootEnd, property } = findRoot(clean);
@@ -269,13 +274,29 @@ function stripJsoncCommentsOnly(text) {
   return out.join('');
 }
 
+// Reject malformed UTF-8 instead of replacing bytes with U+FFFD and then
+// rewriting unrelated settings. Preserve a leading Windows UTF-8 BOM.
+async function readConfigText(file) {
+  const bytes = await readFile(file);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { throw new Error('OpenCode config is not valid UTF-8; repair its encoding before using the installer'); }
+}
+
+async function writeDurableBackup(file, text) {
+  const handle = await open(file, 'wx', 0o600);
+  try {
+    await handle.writeFile(text, 'utf8');
+    await handle.sync();
+  } finally { await handle.close(); }
+}
+
 export async function changeConfigFile({ configPath = defaultConfigPath(), action, dryRun = false } = {}) {
   let original = '';
   let exists = true;
   try {
     const info = await lstat(configPath);
     if (!info.isFile() || info.isSymbolicLink()) throw new Error('Config is not a regular file; edit the real file explicitly');
-    original = await readFile(configPath, 'utf8');
+    original = await readConfigText(configPath);
   }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
@@ -292,7 +313,7 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
     try {
       const info = await lstat(configPath);
       if (!exists || !info.isFile() || info.isSymbolicLink() ||
-          await readFile(configPath, 'utf8') !== original) {
+          await readConfigText(configPath) !== original) {
         throw new Error('OpenCode config changed during this operation; retry after reviewing it');
       }
     } catch (error) {
@@ -303,7 +324,7 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
   await assertUnchanged();
   if (exists) {
     backup = `${configPath}.bak.${new Date().toISOString().replace(/[:.]/g, '-') }.${randomUUID()}`;
-    await writeFile(backup, original, { mode: 0o600, flag: 'wx' });
+    await writeDurableBackup(backup, original);
   }
   const tmp = join(dirname(configPath), `.opencode-queue-manager-${randomUUID()}.tmp`);
   let handle;
