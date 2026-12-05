@@ -53,9 +53,37 @@ export default Plugin.define({
       await ctx.ui.dialog.alert({ title: "Queue Manager - Error", message: detail });
     }
 
-    function sessionID(): string | undefined {
+    let managerLifetime: AbortController | undefined;
+    let managerSession: string | undefined;
+
+    function routedSessionID(): string | undefined {
       const route = ctx.ui.router.current();
       return route?.type === "session" ? route.sessionID : undefined;
+    }
+
+    function sessionID(): string | undefined {
+      const id = routedSessionID();
+      if (managerLifetime && id !== managerSession) managerLifetime.abort();
+      // Returning to the old route must not reauthorize an abandoned dialog.
+      return managerLifetime?.signal.aborted ? undefined : id;
+    }
+
+    async function boundedManagerRequest<T>(timeout: number, request: (signal: AbortSignal) => T | Promise<T>): Promise<T> {
+      const owner = managerLifetime;
+      if (!owner || owner.signal.aborted || !sessionID()) throw new Error("Queue Manager session changed.");
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      owner.signal.addEventListener("abort", cancel, { once: true });
+      const timer = setTimeout(cancel, timeout);
+      try {
+        return await awaitQueueRequest(controller.signal, () => {
+          if (owner !== managerLifetime || owner.signal.aborted || !sessionID()) throw new Error("Queue Manager session changed.");
+          return request(controller.signal);
+        });
+      } finally {
+        clearTimeout(timer);
+        owner.signal.removeEventListener("abort", cancel);
+      }
     }
 
     function checkedRows(state: DraftState, id: string): string[] {
@@ -89,13 +117,13 @@ export default Plugin.define({
       checkedRows(drafts,id);
       let active=true, applied=false;
       try {
-        await rawUpdateDrafts(state=>{
-          if (!active || applied) return;
+        await boundedManagerRequest(10000, signal => rawUpdateDrafts(state=>{
+          if (!active || applied || signal.aborted) return;
           if (sessionID()!==id) throw new Error("Session changed; draft update cancelled.");
           checkedRows(state,id);
           mutate(state);
           applied=true;
-        });
+        }));
       } finally { active=false; }
       if (!applied) throw new Error("Local draft update was not confirmed; reopen the queue before retrying.");
     }
@@ -119,8 +147,7 @@ export default Plugin.define({
     }
 
     async function nativeRequest<T>(timeout: number, request: (signal: AbortSignal) => Promise<T>, id=sessionID()): Promise<T> {
-      const signal=AbortSignal.timeout(timeout);
-      const response=await awaitQueueRequest(signal,()=>{
+      const response=await boundedManagerRequest(timeout, signal=>{
         if(!id||sessionID()!==id)throw new Error("Session changed before native request.");
         return request(signal);
       });
@@ -612,9 +639,17 @@ export default Plugin.define({
     let managerOpen = false;
     async function openManager() {
       if (managerOpen) return;
-      const id = sessionID();
+      const id = routedSessionID();
       if (!id) return ctx.ui.dialog.alert({ title: "Queue Manager", message: "Open a session in the OpenCode v2 terminal UI first, then run /qm." });
       managerOpen = true;
+      const lifetime = new AbortController();
+      managerSession = id;
+      managerLifetime = lifetime;
+      // Observe route changes even while a native request or dialog is pending.
+      // This timer exists only while the manager is open; it makes no host calls.
+      const routeWatch = setInterval(() => {
+        if (routedSessionID() !== id) lifetime.abort();
+      }, 150);
       try {
         for (;;) {
           if (sessionID() !== id) return;
@@ -686,8 +721,14 @@ export default Plugin.define({
           } catch(error) { if(sessionID()===id)await reportError(error); }
         }
       } catch (error) {
-        await reportError(error);
+        if (sessionID() === id) await reportError(error);
       } finally {
+        clearInterval(routeWatch);
+        lifetime.abort();
+        if (managerLifetime === lifetime) {
+          managerLifetime = undefined;
+          managerSession = undefined;
+        }
         managerOpen = false;
       }
     }
