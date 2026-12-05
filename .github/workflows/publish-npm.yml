@@ -23,6 +23,14 @@ jobs:
         with:
           persist-credentials: true
           fetch-depth: 2
+      - name: Reject stale release checkout
+        shell: bash
+        run: |
+          remote="$(git ls-remote --exit-code origin refs/heads/main)"
+          if [[ "$remote" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
+            echo "::error::Release commit is no longer the current main head. Start a new manual release."
+            exit 1
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -40,7 +48,14 @@ jobs:
         run: npm pack --dry-run --ignore-scripts
       - name: Publish with npm Trusted Publishing (OIDC)
         if: steps.prepare.outputs.publish == 'true'
-        run: npm publish --access public --ignore-scripts
+        shell: bash
+        run: |
+          remote="$(git ls-remote --exit-code origin refs/heads/main)"
+          if [[ "$remote" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
+            echo "::error::Release commit is no longer the current main head. Start a new manual release."
+            exit 1
+          fi
+          npm publish --access public --ignore-scripts
       # Keep repository manifest aligned with npm when branch rules allow.
       # A failed sync never hides a successful npm publication.
       - name: Sync published version to main
