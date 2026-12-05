@@ -8,6 +8,8 @@ try {
   else if (result.help) process.stdout.write(result.help);
   else console.log(JSON.stringify(result, null, 2));
 } catch (error) {
-  console.error(`OpenCode Queue Manager: ${error.message}`);
+  const message=error instanceof Error?error.message:String(error);
+  if(args.includes("--json"))console.log(JSON.stringify({ok:false,error:message}));
+  else console.error(`OpenCode Queue Manager: ${message}`);
   process.exitCode = 1;
 }

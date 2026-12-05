@@ -89,6 +89,27 @@ export function parseOpenCodeMajor(value) {
   return match ? Number(match[1]) : NaN;
 }
 
+/** OpenCode 2.4.4 prints ID / VERSION / SOURCE, including TUI-only
+ * targets whose ID is "-". Match SOURCE, not a substring of arbitrary
+ * output or a similarly named package. A partial catalog does not prove
+ * absence, and a listing does not prove plugin activation.
+ * Reference: anomalyco/opencode v2.4.4, packages/cli/src/commands/handlers/plugin/list.ts.
+ */
+export function parsePluginListing(value) {
+  const lines=String(value??'').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').trim().split(/\r?\n/);
+  if (lines.length===1 && lines[0]==='No plugins found') return {listed:false,recognized:true};
+  const header=lines.findIndex(line=>/^\s*ID\s+VERSION\s+SOURCE\s*$/.test(line));
+  if (header<0) return {listed:null,recognized:false};
+  let malformed=false;
+  for (const line of lines.slice(header+1)) {
+    if (!line.trim()) continue;
+    const row=line.match(/^\s*(\S+)\s{2,}(\S+)\s{2,}(.+?)\s*$/);
+    if (!row) { malformed=true; continue; }
+    if (isEnabledManagedEntry(row[3])) return {listed:true,recognized:true};
+  }
+  return {listed:malformed?null:false,recognized:!malformed};
+}
+
 /** All child commands and their arguments are fixed by the installer. */
 export function systemRun(command, args = []) {
   const child = process.platform === 'win32'
@@ -118,7 +139,12 @@ export async function execute(argv, deps = {}) {
   const version = configOnly || npmOnly ? {code:null,stdout:'',stderr:''} : run('opencode', ['--version']);
   const cliFound = version.code === 0;
   const versionText = (version.stdout || version.stderr || '').trim();
-  const cliV2 = cliFound && parseOpenCodeMajor(versionText) >= 2;
+  const cliMajor = parseOpenCodeMajor(versionText);
+  const cliV2 = cliFound && cliMajor >= 2;
+  const cliProbeUncertain = Boolean(!configOnly && !npmOnly && (version.error && version.error !== 'ENOENT' || cliFound && !Number.isFinite(cliMajor)));
+  if (['install','uninstall'].includes(command) && options.method === 'auto' && cliProbeUncertain) {
+    throw new Error('OpenCode CLI version probe was incomplete or unrecognized. No config was changed. Repair the CLI or explicitly use --method config for Desktop-only registration.');
+  }
   // The host also supports opencode.json. Do not create an empty jsonc
   // beside an existing json file, or silently edit one of two configs.
   const configFiles = [];
@@ -157,13 +183,21 @@ export async function execute(argv, deps = {}) {
     // The OpenCode plugin manager can register packages independently of our
     // fallback config file. Distinguish that registration from file contents.
     let cliConfigured = null;
+    let cliListed = null;
+    let cliInventory = cliV2 ? 'unavailable' : 'not-probed';
     if (cliV2) {
       const listing = run('opencode', ['plugin', 'list']);
-      if (listing.code === 0) {
-        cliConfigured = (listing.stdout || '').includes(PACKAGE);
+      if (listing.code === 0 && !listing.error) {
+        const parsed=parsePluginListing(listing.stdout);
+        cliListed=parsed.listed;
+        cliInventory=parsed.recognized?'observed':'unrecognized';
+        // The 2.4+ inventory may be incomplete during activation.
+        // A negative observation is not a confirmed uninstall.
+        if(cliListed===true)cliConfigured=true;
       }
     }
     const configured = configConfigured || cliConfigured === true;
+    const registrationStatus=configured?'observed':configError||cliProbeUncertain||cliV2&&cliListed===null?'unknown':configDisabled?'disabled-in-config':'not-observed';
     const configLock=await (deps.inspectConfigLock??inspectConfigEditLease)(configPath);
     const lockNeedsReview=configLock.state!=='not-observed';
     const legacyOnly=configDetails.some(file=>file.legacyOnly);
@@ -172,17 +206,21 @@ export async function execute(argv, deps = {}) {
       cliFound,
       cliVersion: cliFound ? versionText : undefined,
       cliV2,
+      cliProbeUncertain,
       configPath,
       configDetails,
       configLock,
       legacyOnly,
       configAmbiguous: !options.config && configFiles.length > 1,
       configured,
+      registrationStatus,
       configConfigured,
       configDisabled,
       cliConfigured,
+      cliListed,
+      cliInventory,
       configError,
-      nextStep: lockNeedsReview ? 'Inspect the recorded Queue Manager config lock before using file-mode install/uninstall. Doctor does not remove locks.' : configError ? 'Review the invalid or unreadable config before installing or uninstalling; no file was changed.' : !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : legacyOnly && !cliV2 ? 'Legacy V1 config detected. Queue Manager requires V2; migrate the config or install OpenCode v2 before registration.' : configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
+      nextStep: lockNeedsReview ? 'Inspect the recorded Queue Manager config lock before using file-mode install/uninstall. Doctor does not remove locks.' : configError ? 'Review the invalid or unreadable config before installing or uninstalling; no file was changed.' : !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : legacyOnly && !cliV2 ? 'Legacy V1 config detected. Queue Manager requires V2; migrate the config or install OpenCode v2 before registration.' : configured ? undefined : cliProbeUncertain || cliV2 && cliListed===null ? 'The native CLI inventory could not be confirmed. Inspect OpenCode plugin status or explicitly choose config mode before making changes.' : cliV2 ? 'Registration not observed in this config/inventory snapshot. Reload OpenCode and inspect its plugin list before registering again.' : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
     };
   }
   if (command === 'install-opencode' || command === 'uninstall-opencode') {
@@ -192,8 +230,11 @@ export async function execute(argv, deps = {}) {
     if (!installing && !options.dryRun) {
       const owned = run('npm', ['ls', '-g', '@opencode/cli', '--depth=0', '--json']);
       let found = false;
-      try { found = Boolean(JSON.parse(owned.stdout).dependencies?.['@opencode/cli']); } catch { /* no npm installation found */ }
-      if (!found) throw new Error('OpenCode CLI was not installed with global npm; refusing to uninstall a different installation');
+      try {
+        const installed=JSON.parse(owned.stdout).dependencies?.['@opencode/cli'];
+        found=owned.code===0&&!owned.error&&Boolean(installed&&!installed.missing&&!installed.invalid&&typeof installed.version==='string'&&installed.version.trim());
+      } catch { /* no confirmed npm installation */ }
+      if (!found) throw new Error('Global npm ownership of OpenCode CLI could not be confirmed; refusing to uninstall a different installation');
     }
     if (options.dryRun) return { changed: true, dryRun: true, command: `npm ${args.join(' ')}`, note: 'Only OpenCode CLI; Desktop is unaffected' };
     const output = run('npm', args);
