@@ -9,7 +9,7 @@ import { Plugin, Panel, Command, Style, MenuItem } from "@opencode/plugin/gui";
 import { Schema } from "effect";
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { shiftSelected, moveSelectedToEdge, dropSelected } from "./draft-order.mjs";
-import { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, validQueueAdmission, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } from "./queue-core.mjs";
+import { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, validQueueAdmission, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, confirmQueueSubmission, findQueueAdmission } from "./queue-core.mjs";
 import { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } from "./i18n/index.mjs";
 
 const MAX_REPEAT = 500;
@@ -509,13 +509,20 @@ function QueueView(ctx, props) {
         if(!sameSession(ref)||!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
           if(stopSending())break;
-          const accepted=await nativeRequest(20000,signal=>{
-            if(stopSending())return CANCEL_NOT_STARTED;
-            if(!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
-            return ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal});
-          },ref);
-          if(accepted===CANCEL_NOT_STARTED)break;
-          if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
+          const outcome=await confirmQueueSubmission({
+            reservation:receipt,
+            stillCurrent:()=>{
+              try {return sameSession(ref)&&store.ready()&&sameAdmissionReceipt(store.value?.admission,receipt)&&sameRows(currentRows,current());}
+              catch{return false;}
+            },
+            submit:()=>nativeRequest(20000,signal=>{
+              if(stopSending())return CANCEL_NOT_STARTED;
+              if(!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+              return ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal});
+            },ref),
+            lookup:saved=>nativeRequest(10000,signal=>findQueueAdmission(ref.client,saved,{signal}),ref),
+          });
+          if(outcome==="not-started")break;
         }
         confirmed += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));

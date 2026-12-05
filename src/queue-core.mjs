@@ -347,6 +347,38 @@ export function matchesQueueAdmission(response, reservation) {
     item.payload.metadata?.opencode_queue_manager_admission===reservation.id;
 }
 
+/**
+ * One submitted admission may already have moved into message history when
+ * the reply arrives, or the transport may have lost the acknowledgement.
+ * Resolve only the exact durable receipt through read-only lookups. Never
+ * invoke submit twice, and never treat a missing lookup as a rejection.
+ */
+export async function confirmQueueSubmission({ reservation, submit, lookup, stillCurrent }) {
+  if (!validQueueAdmission(reservation) || !stillCurrent()) {
+    throw new Error("Queue admission is no longer current; no submission was started.");
+  }
+  const saved={id:reservation.id,sessionID:reservation.sessionID,text:reservation.text};
+  let failure;
+  try {
+    const response=await submit();
+    if(response===CANCEL_NOT_STARTED)return "not-started";
+    if(matchesQueueAdmission(response,saved)) {
+      if(!stillCurrent())throw new Error("Queue admission scope changed.");
+      return "confirmed";
+    }
+    failure=new Error("Native admission reply did not match the saved receipt.");
+  } catch(error) { failure=error; }
+  if(!stillCurrent())throw new Error("Admission outcome is uncertain; inspect the original session and saved receipt.",{cause:failure});
+  let observed;
+  try { observed=await lookup(saved); }
+  catch(error) {
+    throw new Error("Admission could not be verified; the saved receipt must be retained.",{cause:error});
+  }
+  if(!stillCurrent())throw new Error("Admission scope changed during verification; keep the saved receipt.");
+  if(observed==="pending"||observed==="delivered")return "confirmed";
+  throw new Error("Admission was not confirmed. Keep the receipt and review the native inbox/history before retrying.",{cause:failure});
+}
+
 /** Resolve an uncertain previous send without initiating new model work. The
  * 2.4.4 client exposes pending items and the delivered message by exact ID.
  * Absence can also mean cancellation/deletion: only the user may authorize

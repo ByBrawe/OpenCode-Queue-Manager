@@ -20,7 +20,7 @@ import {
   deleteAt,
   editAt,
   reserveQueueMessage,
-  matchesQueueAdmission,
+  confirmQueueSubmission,
   findQueueAdmission,
   isCancelableUserPrompt,
   snapshotCancelablePrompts,
@@ -469,11 +469,19 @@ export default Plugin.define({
           }
           if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved) || !same(entries(id))) throw new Error("Drafts or session changed.");
           if(!found){
-            const item=await nativeRequest(20000,signal=>{
-              if(!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or receipt changed before sending.");
-              return ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal});
-            },id);
-            if(!matchesQueueAdmission(item,reserved)) throw new Error("Admission not confirmed. Review native inbox and history.");
+            const outcome=await confirmQueueSubmission({
+              reservation:reserved,
+              stillCurrent:()=>{
+                try {return sessionID()===id&&sameAdmissionReceipt(drafts.admissions?.[id],reserved)&&same(entries(id));}
+                catch{return false;}
+              },
+              submit:()=>nativeRequest(20000,signal=>{
+                if(!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or receipt changed before sending.");
+                return ctx.client.session.prompt({sessionID:id,id:reserved.id,text:reserved.text,delivery:"queue",metadata:{opencode_queue_manager_admission:reserved.id}},{signal});
+              },id),
+              lookup:(saved:Admission)=>nativeRequest(10000,signal=>findQueueAdmission(ctx.client,saved,{signal}),id),
+            });
+            if(outcome!=="confirmed")throw new Error("Admission was not started; the saved receipt was kept.");
           }
           confirmed++;
           if(sessionID()!==id)throw new Error("Session changed after admission. The receipt is retained for review.");

@@ -353,6 +353,38 @@ function matchesQueueAdmission(response, reservation) {
     item.payload.metadata?.opencode_queue_manager_admission===reservation.id;
 }
 
+/**
+ * One submitted admission may already have moved into message history when
+ * the reply arrives, or the transport may have lost the acknowledgement.
+ * Resolve only the exact durable receipt through read-only lookups. Never
+ * invoke submit twice, and never treat a missing lookup as a rejection.
+ */
+async function confirmQueueSubmission({ reservation, submit, lookup, stillCurrent }) {
+  if (!validQueueAdmission(reservation) || !stillCurrent()) {
+    throw new Error("Queue admission is no longer current; no submission was started.");
+  }
+  const saved={id:reservation.id,sessionID:reservation.sessionID,text:reservation.text};
+  let failure;
+  try {
+    const response=await submit();
+    if(response===CANCEL_NOT_STARTED)return "not-started";
+    if(matchesQueueAdmission(response,saved)) {
+      if(!stillCurrent())throw new Error("Queue admission scope changed.");
+      return "confirmed";
+    }
+    failure=new Error("Native admission reply did not match the saved receipt.");
+  } catch(error) { failure=error; }
+  if(!stillCurrent())throw new Error("Admission outcome is uncertain; inspect the original session and saved receipt.",{cause:failure});
+  let observed;
+  try { observed=await lookup(saved); }
+  catch(error) {
+    throw new Error("Admission could not be verified; the saved receipt must be retained.",{cause:error});
+  }
+  if(!stillCurrent())throw new Error("Admission scope changed during verification; keep the saved receipt.");
+  if(observed==="pending"||observed==="delivered")return "confirmed";
+  throw new Error("Admission was not confirmed. Keep the receipt and review the native inbox/history before retrying.",{cause:failure});
+}
+
 /** Resolve an uncertain previous send without initiating new model work. The
  * 2.4.4 client exposes pending items and the delivered message by exact ID.
  * Absence can also mean cancellation/deletion: only the user may authorize
@@ -419,7 +451,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
   if (await pendingMatch()) return "pending";
   return await historyMatch() ? "delivered" : "missing";
 }
-return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, snapshotDraftRows, sameDraftRows, draftPayloadFits, sameAdmissionReceipt, validQueueAdmission, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, findQueueAdmission };
+return { MAX_BATCH, MAX_FILE_LINES, MAX_IMPORT_BYTES, MAX_DRAFT_BYTES, snapshotDraftRows, sameDraftRows, draftPayloadFits, sameAdmissionReceipt, validQueueAdmission, normalizeCount, repeatMessage, parseMessageLines, editAt, deleteAt, moveAt, summarize, flushDrafts, awaitQueueRequest, assertNativeInbox, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, CANCEL_NOT_STARTED, cancelConfirmedPrompts, newQueueMessageID, reserveQueueMessage, assertNativeMutationResponse, matchesQueueAdmission, confirmQueueSubmission, findQueueAdmission };
 })();
 
 // src/draft-order.mjs
@@ -2021,7 +2053,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, validQueueAdmission, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, validQueueAdmission, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, confirmQueueSubmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2521,13 +2553,20 @@ function QueueView(ctx, props) {
         if(!sameSession(ref)||!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
         if(!found){
           if(stopSending())break;
-          const accepted=await nativeRequest(20000,signal=>{
-            if(stopSending())return CANCEL_NOT_STARTED;
-            if(!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
-            return ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal});
-          },ref);
-          if(accepted===CANCEL_NOT_STARTED)break;
-          if(!matchesQueueAdmission(accepted,receipt))throw new Error(t("error.admissionPending"));
+          const outcome=await confirmQueueSubmission({
+            reservation:receipt,
+            stillCurrent:()=>{
+              try {return sameSession(ref)&&store.ready()&&sameAdmissionReceipt(store.value?.admission,receipt)&&sameRows(currentRows,current());}
+              catch{return false;}
+            },
+            submit:()=>nativeRequest(20000,signal=>{
+              if(stopSending())return CANCEL_NOT_STARTED;
+              if(!sameAdmissionReceipt(store.value?.admission,receipt)||!sameRows(currentRows,current()))throw new Error(t("error.draftsChanged"));
+              return ref.client.session.prompt({sessionID:ref.id,id:receipt.id,text:receipt.text,delivery:"queue",metadata:{opencode_queue_manager_admission:receipt.id}},{signal});
+            },ref),
+            lookup:saved=>nativeRequest(10000,signal=>findQueueAdmission(ref.client,saved,{signal}),ref),
+          });
+          if(outcome==="not-started")break;
         }
         confirmed += 1;
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
