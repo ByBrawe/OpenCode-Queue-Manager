@@ -276,8 +276,12 @@ function stripJsoncCommentsOnly(text) {
 
 // Reject malformed UTF-8 instead of replacing bytes with U+FFFD and then
 // rewriting unrelated settings. Preserve a leading Windows UTF-8 BOM.
-async function readConfigText(file) {
+export async function readConfigText(file) {
+  const info=await lstat(file);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error('Config is not a regular file; edit the real file explicitly');
+  if (info.size>16*1024*1024) throw new Error('OpenCode config exceeds 16 MiB; inspect it manually');
   const bytes = await readFile(file);
+  if (bytes.byteLength>16*1024*1024) throw new Error('OpenCode config exceeds 16 MiB; inspect it manually');
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw new Error('OpenCode config is not valid UTF-8; repair its encoding before using the installer'); }
 }
@@ -288,6 +292,32 @@ async function writeDurableBackup(file, text) {
     await handle.writeFile(text, 'utf8');
     await handle.sync();
   } finally { await handle.close(); }
+}
+
+// Serialize this installer's edits in the same config directory. Do not
+// claim cooperation from the host CLI or an external editor; the content
+// comparison below remains necessary. A stale lock is review-only.
+async function acquireConfigEditLease(directory) {
+  const file=join(directory,'.opencode-queue-manager-config.lock');
+  const owner=JSON.stringify({version:1,pid:process.pid,token:randomUUID(),createdAt:Date.now()})+'\n';
+  let handle;
+  try { handle=await open(file,'wx',0o600); }
+  catch(error) {
+    if (error.code==='EEXIST') throw new Error('Another Queue Manager config edit is active or left an unresolved lock: '+file+'. Review its owner before retrying.');
+    throw error;
+  }
+  try { await handle.writeFile(owner,'utf8'); await handle.sync(); }
+  catch(error) {
+    // A partial lock is intentionally retained rather than blindly removed.
+    throw new Error('Config edit lock could not be published; inspect '+file,{cause:error});
+  } finally { await handle.close(); }
+  return async()=>{
+    const info=await lstat(file);
+    if (!info.isFile() || info.isSymbolicLink() || info.size>4096 || await readFile(file,'utf8')!==owner) {
+      throw new Error('Config edit lock changed; it was not removed: '+file);
+    }
+    await rm(file);
+  };
 }
 
 export async function changeConfigFile({ configPath = defaultConfigPath(), action, dryRun = false } = {}) {
@@ -306,7 +336,9 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
   const plan = planConfigChange(original, action);
   if (!plan.changed || dryRun) return { changed: plan.changed, dryRun, configPath, method: 'config' };
   await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
-  let backup;
+  const release=await acquireConfigEditLease(dirname(configPath));
+  let backup, lockWarning;
+  try {
   // Detect external edits before replacing the config; the backup is the
   // exact snapshot used to compute the change, not a later version of it.
   const assertUnchanged = async () => {
@@ -364,5 +396,9 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
     if (handle) await handle.close().catch(()=>{});
     if (created) await rm(tmp, {force:true}).catch(()=>{});
   }
-  return { changed: true, configPath, backup, method: 'config' };
+  } finally {
+    try { await release(); }
+    catch(error) { lockWarning=String(error?.message||error); }
+  }
+  return { changed: true, configPath, backup, method: 'config', ...(lockWarning?{lockWarning}:{}) };
 }
