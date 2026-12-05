@@ -46,20 +46,24 @@ export default Plugin.define({
       initial: { sessions: {}, admissions: {} } as DraftState,
     });
 
-    const message = (title: string, body: string) =>
+    const message = (title: string, body: string) => {
+      if (!managerLifetime || !sessionID()) return;
       ctx.ui.toast.show({ title, message: body, variant: "info" });
+    };
 
     async function reportError(error: unknown) {
       const detail = error instanceof Error ? error.message : String(error);
-      await ctx.ui.dialog.alert({ title: "Queue Manager - Error", message: detail });
+      await alertDialog({ title: "Queue Manager - Error", message: detail });
     }
 
     let managerLifetime: AbortController | undefined;
     let managerSession: string | undefined;
 
     function routedSessionID(): string | undefined {
-      const route = ctx.ui.router.current();
-      return route?.type === "session" ? route.sessionID : undefined;
+      try {
+        const route = ctx.ui.router.current();
+        return route?.type === "session" ? route.sessionID : undefined;
+      } catch { return undefined; }
     }
 
     function sessionID(): string | undefined {
@@ -67,6 +71,25 @@ export default Plugin.define({
       if (managerLifetime && id !== managerSession) managerLifetime.abort();
       // Returning to the old route must not reauthorize an abandoned dialog.
       return managerLifetime?.signal.aborted ? undefined : id;
+    }
+
+    // The host owns modal dismissal. Do not race it and open another
+    // modal on top of a still-visible old one. Reject stale results and
+    // prevent every subsequent dialog/toast after the manager loses scope.
+    async function scopedDialog<T>(work: () => T | Promise<T>): Promise<T | undefined> {
+      const owner = managerLifetime;
+      if (!owner || owner.signal.aborted || !sessionID()) return undefined;
+      const response = await work();
+      if (owner !== managerLifetime || owner.signal.aborted || !sessionID()) return undefined;
+      return response;
+    }
+
+    async function confirmDialog(input: Parameters<typeof ctx.ui.dialog.confirm>[0]) {
+      return (await scopedDialog(() => ctx.ui.dialog.confirm(input))) === true;
+    }
+
+    async function alertDialog(input: Parameters<typeof ctx.ui.dialog.alert>[0]): Promise<void> {
+      await scopedDialog(() => ctx.ui.dialog.alert(input));
     }
 
     async function boundedManagerRequest<T>(timeout: number, request: (signal: AbortSignal) => T | Promise<T>): Promise<T> {
@@ -170,11 +193,11 @@ export default Plugin.define({
     }
 
     async function choose(title: string, options: MenuOption[]): Promise<string | undefined> {
-      return ctx.ui.dialog.select({ title, options });
+      return scopedDialog(() => ctx.ui.dialog.select({ title, options }));
     }
 
     async function getText(title: string, placeholder: string): Promise<string | undefined> {
-      const text = await ctx.ui.dialog.prompt({ title, placeholder });
+      const text = await scopedDialog(() => ctx.ui.dialog.prompt({ title, placeholder }));
       return typeof text === "string" && text.trim() ? text.trim() : undefined;
     }
 
@@ -201,7 +224,7 @@ export default Plugin.define({
       if (!preset) return;
       const text = preset === "custom" ? await getText("Message to repeat", "your prompt") : preset;
       if (!text) return;
-      const confirmed = await ctx.ui.dialog.confirm({
+      const confirmed = await confirmDialog({
         title: "Create repeated draft items?",
         message: `Stage ${count} copies of '${summarize(text, 55)}'? No prompts will be sent yet.`,
         label: { confirm: "Stage", cancel: "Cancel" },
@@ -253,7 +276,7 @@ export default Plugin.define({
         const content = await boundedManagerRequest(15000,signal=>readImportFile(path,signal));
         if(sessionID()!==id)return;
         const lines = parseMessageLines(content);
-        const ok = await ctx.ui.dialog.confirm({
+        const ok = await confirmDialog({
           title: "Import message list",
           message: `Stage ${lines.length} messages from ${path}?`,
           label: { confirm: "Import", cancel: "Cancel" },
@@ -307,7 +330,7 @@ export default Plugin.define({
       for (;;) {
         if (sessionID() !== id) return;
         const list = entries(id);
-        if (!list.length) return ctx.ui.dialog.alert({ title: "Drafts", message: "Draft list is empty." });
+        if (!list.length) return alertDialog({ title: "Drafts", message: "Draft list is empty." });
         const {visible,total,pages}=pageOf(list,state,text=>text);
         const selected = await choose(`Drafts (${total}/${list.length}) · page ${state.page+1}/${pages}`, [
           ...visible.map(({row:text,index}) => ({
@@ -337,7 +360,7 @@ export default Plugin.define({
         try {
           if (sessionID()!==id)return;
           if(action==="view"){
-            await ctx.ui.dialog.alert({title:"Draft #"+(i+1),message:list[i].slice(0,8000)+(list[i].length>8000?"\n… (preview truncated)":"")});
+            await alertDialog({title:"Draft #"+(i+1),message:list[i].slice(0,8000)+(list[i].length>8000?"\n… (preview truncated)":"")});
           } else if (action === "edit") {
             const next = await getText(`Replace draft #${i + 1}`, summarize(list[i], 65));
             if (next) await storeEntries(id, editAt(list, i, next), list);
@@ -383,7 +406,7 @@ export default Plugin.define({
       const snapshot = entries(id);
       const count = snapshot.length;
       if (!count) return;
-      const ok = await ctx.ui.dialog.confirm({
+      const ok = await confirmDialog({
         title: "Clear draft list?",
         message: `Delete ${count} draft entries? Native OpenCode pending prompts are NOT affected.`,
         label: { confirm: "Clear drafts", cancel: "Cancel" },
@@ -402,7 +425,7 @@ export default Plugin.define({
       if(!choice||sessionID()!==id)return;
       const limit=choice==="all"?snapshot.length:Number(choice);
       if(!Number.isSafeInteger(limit)||limit<1||limit>snapshot.length)return;
-      const ok = await ctx.ui.dialog.confirm({
+      const ok = await confirmDialog({
         title: "Publish to OpenCode native queue?",
         message: `Send ${limit} of ${snapshot.length} messages to this session? They can execute and incur provider costs.${previous ? "\nUnresolved admission: retry uses the same native message ID. Review history first." : ""}`,
         label: { confirm: "Publish", cancel: "Cancel" },
@@ -438,7 +461,7 @@ export default Plugin.define({
             if(sessionID()!==id || !sameAdmissionReceipt(drafts.admissions?.[id],reserved)) throw new Error("Session or reservation changed.");
             found=result!=="missing";
             if(!found){
-              const retry=await ctx.ui.dialog.confirm({title:"Reserved message is absent",message:reserved.id+"\nThe previous message may have been cancelled/deleted or never admitted. Sending again may start model work. Retry only if intended.",label:{confirm:"Retry",cancel:"Keep reservation"}});
+              const retry=await confirmDialog({title:"Reserved message is absent",message:reserved.id+"\nThe previous message may have been cancelled/deleted or never admitted. Sending again may start model work. Retry only if intended.",label:{confirm:"Retry",cancel:"Keep reservation"}});
               if(!retry){await syncPending(id,false);return;}
               if(sessionID()!==id||!sameAdmissionReceipt(drafts.admissions?.[id],reserved)||!same(entries(id)))throw new Error("Drafts or session changed.");
               found=(await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,reserved,{signal}),id))!=="missing";
@@ -485,15 +508,15 @@ export default Plugin.define({
       const same=(value:Admission|undefined)=>sameAdmissionReceipt(value,receipt);
       const state=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}),id);
       if(sessionID()!==id||!same(drafts.admissions?.[id]))throw new Error("Session or receipt changed.");
-      if(state==="missing")return ctx.ui.dialog.alert({title:"Admission not found",message:"The receipt and every draft were kept. No native message was sent."});
+      if(state==="missing")return alertDialog({title:"Admission not found",message:"The receipt and every draft were kept. No native message was sent."});
       const detail=state==="pending"?"Exact message is still pending in the native queue.":"Exact message was delivered.";
-      if(rows[0]!==receipt.text)return ctx.ui.dialog.alert({title:"Admission verified",message:detail+"\nThe receipt does not match the first draft. All local drafts were kept."});
-      const ok=await ctx.ui.dialog.confirm({title:"Reconcile confirmed admission?",message:detail+"\n"+receipt.id+"\nRemove only the confirmed first local draft and its receipt? No native message will be sent or cancelled.",label:{confirm:"Reconcile local draft",cancel:"Keep receipt"}});
+      if(rows[0]!==receipt.text)return alertDialog({title:"Admission verified",message:detail+"\nThe receipt does not match the first draft. All local drafts were kept."});
+      const ok=await confirmDialog({title:"Reconcile confirmed admission?",message:detail+"\n"+receipt.id+"\nRemove only the confirmed first local draft and its receipt? No native message will be sent or cancelled.",label:{confirm:"Reconcile local draft",cancel:"Keep receipt"}});
       if(!ok||sessionID()!==id)return;
       if(!same(drafts.admissions?.[id]))throw new Error("Receipt changed.");
       const verified=await nativeRequest(10000,signal=>findQueueAdmission(ctx.client,receipt,{signal}),id);
       if(sessionID()!==id)return;
-      if(verified==="missing")return ctx.ui.dialog.alert({title:"Admission not found",message:"The receipt and drafts were kept; no native message was sent."});
+      if(verified==="missing")return alertDialog({title:"Admission not found",message:"The receipt and drafts were kept; no native message was sent."});
       await updateDrafts(state=>{
         const current=state.sessions[id]??[];
         if(sessionID()!==id||!same(state.admissions?.[id])||current.length!==rows.length||current.some((v,i)=>v!==rows[i]))throw new Error("Session, receipt or drafts changed.");
@@ -509,7 +532,7 @@ export default Plugin.define({
       if(!receipt) return;
       const rows=entries(id);
       const matched=receipt.sessionID===id&&rows[0]===receipt.text;
-      const ok=await ctx.ui.dialog.confirm({
+      const ok=await confirmDialog({
         title:"Discard uncertain first draft?",
         message:receipt.id+"\n"+(matched?"After reviewing native inbox/history, remove only the local first draft. No native message is sent or cancelled.":"The receipt no longer matches the first draft. Clear only the receipt after reviewing native history; every draft is preserved."),
         label:{confirm:"Discard local draft",cancel:"Keep reservation"},
@@ -534,8 +557,8 @@ export default Plugin.define({
       const unchanged=()=>sessionID()===id&&sameAdmissionReceipt(drafts.admissions?.[id],receipt)&&sameDraftRows(rows,entries(id));
       const first=await lookup();
       if(!unchanged())throw new Error("Session, receipt or drafts changed.");
-      if(first!=="missing")return ctx.ui.dialog.alert({title:"Saved message found",message:"Keep the receipt and use Verify saved admission instead."});
-      const ok=await ctx.ui.dialog.confirm({
+      if(first!=="missing")return alertDialog({title:"Saved message found",message:"Keep the receipt and use Verify saved admission instead."});
+      const ok=await confirmDialog({
         title:"Keep draft and clear missing receipt?",
         message:receipt.id+"\nThe saved ID was not found. This does not prove the message never ran. A later publish uses a new ID and could duplicate earlier work. Keep all drafts and clear only this receipt? No native message will be sent or cancelled now.",
         label:{confirm:"Keep draft / clear receipt",cancel:"Keep reservation"},
@@ -544,7 +567,7 @@ export default Plugin.define({
       if(!unchanged())throw new Error("Session, receipt or drafts changed.");
       const second=await lookup();
       if(!unchanged())throw new Error("Session, receipt or drafts changed.");
-      if(second!=="missing")return ctx.ui.dialog.alert({title:"Saved message found",message:"Receipt and drafts were kept. Use Verify saved admission instead."});
+      if(second!=="missing")return alertDialog({title:"Saved message found",message:"Receipt and drafts were kept. Use Verify saved admission instead."});
       await updateDrafts(state=>{
         if(sessionID()!==id||!sameAdmissionReceipt(state.admissions?.[id],receipt)||!sameDraftRows(rows,state.sessions[id]))throw new Error("Session, receipt or drafts changed.");
         delete state.admissions![id];
@@ -559,7 +582,7 @@ export default Plugin.define({
         if (sessionID() !== id) return;
         const all = await listNative(id);
         if(sessionID()!==id)return;
-        if (!all.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No pending items." });
+        if (!all.length) return alertDialog({ title: "Native inbox", message: "No pending items." });
         const preview=(item:typeof all[number])=>item.type==="user"||item.type==="synthetic"?String(item.payload?.text??""):"["+item.type+"]";
         const {visible,total,pages}=pageOf(all,state,item=>[preview(item),item.id,item.type,item.delivery].join(" "));
         const selection = await choose(`Native inbox (${total}/${all.length}) · page ${state.page+1}/${pages}`, [
@@ -583,13 +606,13 @@ export default Plugin.define({
         if(sessionID()!==id)return;
         if(decision==="view"){
           const text=preview(item);
-          await ctx.ui.dialog.alert({title:item.id,message:item.type+" · "+item.delivery+(isCancelableUserPrompt(item)?"":" · Protected")+"\n\n"+text.slice(0,8000)+(text.length>8000?"\n… (preview truncated)":"")});
+          await alertDialog({title:item.id,message:item.type+" · "+item.delivery+(isCancelableUserPrompt(item)?"":" · Protected")+"\n\n"+text.slice(0,8000)+(text.length>8000?"\n… (preview truncated)":"")});
           continue;
         }
         if (decision !== "cancel" || !isCancelableUserPrompt(item)) continue;
         const expected=snapshotCancelablePrompts([item])[0];
         if (!expected) continue;
-        const confirmed = await ctx.ui.dialog.confirm({
+        const confirmed = await confirmDialog({
           title: "Cancel pending item?",
           message: item.id+"\n"+summarize(preview(item),200)+"\nThis cannot stop a message already being executed; only still-pending items can be cancelled.",
           label: { confirm: "Cancel item", cancel: "Keep" },
@@ -621,8 +644,8 @@ export default Plugin.define({
       const all = await listNative(id);
       if(sessionID()!==id)return;
       const pending = snapshotCancelablePrompts(all);
-      if (!pending.length) return ctx.ui.dialog.alert({ title: "Native inbox", message: "No queued user prompts to cancel." });
-      const ok = await ctx.ui.dialog.confirm({
+      if (!pending.length) return alertDialog({ title: "Native inbox", message: "No queued user prompts to cancel." });
+      const ok = await confirmDialog({
         title: "Cancel ALL native queued user prompts?",
         message: `Cancel ${pending.length} queued USER prompts? Synthetic, move and compaction entries will be kept. This does not stop active execution.`,
         label: { confirm: "Cancel queued prompts", cancel: "Keep all" },
@@ -661,9 +684,11 @@ export default Plugin.define({
       // Observe route changes even while a native request or dialog is pending.
       // This timer exists only while the manager is open; it makes no host calls.
       const routeWatch = setInterval(() => {
-        try { if (routedSessionID() !== id) lifetime.abort(); }
-        catch { lifetime.abort(); }
+        if (routedSessionID() !== id) lifetime.abort();
       }, 150);
+      const stopRouteWatch = () => clearInterval(routeWatch);
+      lifetime.signal.addEventListener("abort", stopRouteWatch, {once:true});
+      routeWatch.unref?.();
       try {
         for (;;) {
           if (sessionID() !== id) return;
@@ -719,7 +744,7 @@ export default Plugin.define({
           if (!item || item === "exit" || sessionID() !== id) return;
           if (!options.some(option=>option.value===item)) continue;
           try {
-          if (item === "draft-storage-error") await ctx.ui.dialog.alert({title:"Draft storage unavailable",message:"Saved drafts or admission records could not be read safely. No local data was modified. Native inbox review and cancellation remain available. Inspect the store before editing or publishing."});
+          if (item === "draft-storage-error") await alertDialog({title:"Draft storage unavailable",message:"Saved drafts or admission records could not be read safely. No local data was modified. Native inbox review and cancellation remain available. Inspect the store before editing or publishing."});
           if (item === "repeat") await createRepeated(id);
           if (item === "one") await addOne(id);
           if (item === "import") await importFile(id);
@@ -737,7 +762,8 @@ export default Plugin.define({
       } catch (error) {
         if (sessionID() === id) await reportError(error);
       } finally {
-        clearInterval(routeWatch);
+        lifetime.signal.removeEventListener("abort", stopRouteWatch);
+        stopRouteWatch();
         lifetime.abort();
         if (managerLifetime === lifetime) {
           managerLifetime = undefined;
