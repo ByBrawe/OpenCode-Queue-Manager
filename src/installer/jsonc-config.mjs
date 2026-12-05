@@ -51,7 +51,10 @@ export function stripJsonc(source) {
     if (string || out[i] !== ',') continue;
     let next = i + 1;
     while (/\s/.test(out[next] ?? '') && next < out.length) next++;
-    if (out[next] === '}' || out[next] === ']') out[i] = ' ';
+    let previous = i - 1;
+    while (previous >= 0 && /\s/.test(out[previous] ?? '')) previous--;
+    if ((out[next] === '}' || out[next] === ']') && previous >= 0 &&
+        !['{', '[', ',', ':'].includes(out[previous])) out[i] = ' ';
   }
   return out.join('');
 }
