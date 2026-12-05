@@ -276,14 +276,23 @@ function stripJsoncCommentsOnly(text) {
 
 // Reject malformed UTF-8 instead of replacing bytes with U+FFFD and then
 // rewriting unrelated settings. Preserve a leading Windows UTF-8 BOM.
-async function readBoundedRegularFile(file, maximum) {
+const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
+
+function sameFileSnapshot(before, after) {
+  return before.dev===after.dev && before.ino===after.ino &&
+    before.size===after.size && before.mtimeMs===after.mtimeMs &&
+    before.ctimeMs===after.ctimeMs && before.mode===after.mode;
+}
+
+async function readBoundedRegularFile(file, maximum, expected) {
   const info=await lstat(file);
+  if(expected && !sameFileSnapshot(expected,info)) throw new Error('File changed before reading: '+file);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error('Not a regular file: '+file);
   if (info.size>maximum) throw new Error('File exceeds '+maximum+' bytes: '+file);
   const handle=await open(file,'r');
   try {
     const opened=await handle.stat();
-    if (!opened.isFile() || opened.size>maximum) throw new Error('File is not a regular bounded file: '+file);
+    if (!opened.isFile() || opened.size>maximum || !sameFileSnapshot(info,opened)) throw new Error('File changed during open: '+file);
     const chunks=[];
     let offset=0;
     // Small config files should not allocate the full 16 MiB allowance
@@ -296,14 +305,31 @@ async function readBoundedRegularFile(file, maximum) {
       offset+=bytesRead;
     }
     if(offset>maximum)throw new Error('File grew beyond '+maximum+' bytes: '+file);
+    if(!sameFileSnapshot(opened,await handle.stat()) || !sameFileSnapshot(opened,await lstat(file)) || offset!==opened.size) {
+      throw new Error('File changed during reading: '+file);
+    }
     return Buffer.concat(chunks,offset);
   } finally {await handle.close();}
 }
 
-export async function readConfigText(file) {
-  const bytes=await readBoundedRegularFile(file,16*1024*1024);
+async function readConfigSnapshotText(file, expected) {
+  const bytes=await readBoundedRegularFile(file,MAX_CONFIG_BYTES,expected);
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw new Error('OpenCode config is not valid UTF-8; repair its encoding before using the installer'); }
+}
+
+export async function readConfigText(file) {
+  return readConfigSnapshotText(file);
+}
+
+// Rename/link publication already committed. Do not report a successful
+// edit as rejected on a filesystem that cannot flush directory metadata.
+async function flushConfigDirectory(directory) {
+  if(process.platform==='win32') return;
+  try {
+    const handle=await open(directory,'r');
+    try { await handle.sync(); } finally { await handle.close(); }
+  } catch {}
 }
 
 function configLockPath(directory) {
@@ -354,41 +380,46 @@ async function acquireConfigEditLease(directory) {
     if (error.code==='EEXIST') throw new Error('Another Queue Manager config edit is active or left an unresolved lock: '+file+'. Review its owner before retrying.');
     throw error;
   }
-  try { await handle.writeFile(owner,'utf8'); await handle.sync(); }
+  let published;
+  try { await handle.writeFile(owner,'utf8'); await handle.sync(); published=await handle.stat(); }
   catch(error) {
     // A partial lock is intentionally retained rather than blindly removed.
     throw new Error('Config edit lock could not be published; inspect '+file,{cause:error});
   } finally { await handle.close(); }
-  return async()=>{
-    if ((await readBoundedRegularFile(file,4096)).toString('utf8')!==owner) {
-      throw new Error('Config edit lock changed; it was not removed: '+file);
+  const assertOwned=async()=>{
+    if ((await readBoundedRegularFile(file,4096,published)).toString('utf8')!==owner) {
+      throw new Error('Config edit lock changed; no further edit authorized: '+file);
     }
-    await rm(file);
   };
+  return { assertOwned, release:async()=>{
+    await assertOwned();
+    await rm(file);
+  }};
 }
 
 export async function changeConfigFile({ configPath = defaultConfigPath(), action, dryRun = false, requireSingleConfig = false } = {}) {
   let original = '';
-  let exists = true;
-  try {
-    const info = await lstat(configPath);
-    if (!info.isFile() || info.isSymbolicLink()) throw new Error('Config is not a regular file; edit the real file explicitly');
-    original = await readConfigText(configPath);
-  }
-  catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    exists = false;
-  }
+  let originalInfo;
+  try { originalInfo=await lstat(configPath); }
+  catch(error) { if(error.code!=='ENOENT') throw error; }
+  const exists=Boolean(originalInfo);
+  // Only the initial lstat may establish absence. A file that disappears
+  // during reading is a concurrent change, not a new empty config.
+  if (exists) original=await readConfigSnapshotText(configPath,originalInfo);
   if (!exists && action === 'uninstall') return { changed: false, configPath, method: 'config' };
   const plan = planConfigChange(original, action);
+  if(plan.changed && Buffer.byteLength(plan.content,'utf8')>MAX_CONFIG_BYTES) {
+    throw new Error('Edited config exceeds 16 MiB; existing file was not changed');
+  }
   if (!plan.changed || dryRun) return { changed: plan.changed, dryRun, configPath, method: 'config' };
   await mkdir(dirname(configPath), { recursive: true, mode: 0o700 });
-  const release=await acquireConfigEditLease(dirname(configPath));
+  const lease=await acquireConfigEditLease(dirname(configPath));
   let backup, lockWarning;
   try {
   // Detect external edits before replacing the config; the backup is the
   // exact snapshot used to compute the change, not a later version of it.
   const assertUnchanged = async () => {
+    await lease.assertOwned();
     // The auto-selection performed by the CLI happened before our lease.
     // Recheck the alternate dialect before publishing, not only before
     // acquiring the lock. An explicit --config selection is different.
@@ -405,8 +436,8 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
     }
     try {
       const info = await lstat(configPath);
-      if (!exists || !info.isFile() || info.isSymbolicLink() ||
-          await readConfigText(configPath) !== original) {
+      if (!exists || !info.isFile() || info.isSymbolicLink() || !sameFileSnapshot(originalInfo,info) ||
+          await readConfigSnapshotText(configPath,originalInfo) !== original) {
         throw new Error('OpenCode config changed during this operation; retry after reviewing it');
       }
     } catch (error) {
@@ -418,6 +449,7 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
   if (exists) {
     backup = `${configPath}.bak.${new Date().toISOString().replace(/[:.]/g, '-') }.${randomUUID()}`;
     await writeDurableBackup(backup, original);
+    await flushConfigDirectory(dirname(configPath));
   }
   const tmp = join(dirname(configPath), `.opencode-queue-manager-${randomUUID()}.tmp`);
   let handle;
@@ -457,8 +489,9 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
     if (handle) await handle.close().catch(()=>{});
     if (created) await rm(tmp, {force:true}).catch(()=>{});
   }
+  await flushConfigDirectory(dirname(configPath));
   } finally {
-    try { await release(); }
+    try { await lease.release(); }
     catch(error) { lockWarning=String(error?.message||error); }
   }
   return { changed: true, configPath, backup, method: 'config', ...(lockWarning?{lockWarning}:{}) };
