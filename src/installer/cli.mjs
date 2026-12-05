@@ -140,8 +140,15 @@ export async function execute(argv, deps = {}) {
     let configDisabled = false;
     const configDetails = configFiles.map(({path,raw}) => {
       try {
-        const entries = parseConfig(raw).plugins || [];
-        return {path, enabled:entries.some(isEnabledManagedEntry), disabled:entries.some(isManagedEntry)&&!entries.some(isEnabledManagedEntry)};
+        const data=parseConfig(raw);
+        const entries=data.plugins||[];
+        const enabledCount=entries.filter(isEnabledManagedEntry).length;
+        const managedCount=entries.filter(isManagedEntry).length;
+        const legacyOnly=Object.hasOwn(data,"plugin")&&!Object.hasOwn(data,"plugins");
+        const ambiguous=enabledCount>1||(enabledCount===0&&managedCount>1);
+        return {path,enabled:enabledCount>0,disabled:managedCount>0&&enabledCount===0,
+          legacyOnly,managedCount,
+          ...(ambiguous?{error:"Multiple Queue Manager registrations have ambiguous pins/options."}:{})};
       } catch (error) { return {path,error:error.message}; }
     });
     configConfigured = configDetails.some(file=>file.enabled===true);
@@ -159,6 +166,7 @@ export async function execute(argv, deps = {}) {
     const configured = configConfigured || cliConfigured === true;
     const configLock=await (deps.inspectConfigLock??inspectConfigEditLease)(configPath);
     const lockNeedsReview=configLock.state!=='not-observed';
+    const legacyOnly=configDetails.some(file=>file.legacyOnly);
     return {
       platform: 'opencode',
       cliFound,
@@ -167,13 +175,14 @@ export async function execute(argv, deps = {}) {
       configPath,
       configDetails,
       configLock,
+      legacyOnly,
       configAmbiguous: !options.config && configFiles.length > 1,
       configured,
       configConfigured,
       configDisabled,
       cliConfigured,
       configError,
-      nextStep: lockNeedsReview ? 'Inspect the recorded Queue Manager config lock before using file-mode install/uninstall. Doctor does not remove locks.' : configError ? 'Review the invalid or unreadable config before installing or uninstalling; no file was changed.' : !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
+      nextStep: lockNeedsReview ? 'Inspect the recorded Queue Manager config lock before using file-mode install/uninstall. Doctor does not remove locks.' : configError ? 'Review the invalid or unreadable config before installing or uninstalling; no file was changed.' : !options.config && configFiles.length > 1 ? 'Both opencode.json and opencode.jsonc exist. Review both registrations; use the native CLI or specify --config PATH for a file edit.' : legacyOnly && !cliV2 ? 'Legacy V1 config detected. Queue Manager requires V2; migrate the config or install OpenCode v2 before registration.' : configured ? undefined : 'Run npx @bybrawe/opencode-queue-manager@latest install to register the plugin in OpenCode.',
     };
   }
   if (command === 'install-opencode' || command === 'uninstall-opencode') {
@@ -199,7 +208,7 @@ export async function execute(argv, deps = {}) {
   if (method === 'config') {
     if (configErrors.length) throw new Error('Unable to inspect config: '+configErrors.map(file=>file.path+": "+file.error).join("; "));
     if (!options.config && configFiles.length > 1) throw new Error('Both opencode.json and opencode.jsonc exist. Specify --config PATH or use the official CLI; no file was changed.');
-    return { platform: 'opencode', ...(await change({ action: command, configPath, dryRun: options.dryRun })) };
+    return { platform: 'opencode', ...(await change({ action: command, configPath, dryRun: options.dryRun, requireSingleConfig: !options.config })) };
   }
   const subcommand = command === 'install' ? 'add' : command === 'uninstall' ? 'remove' : 'update';
   const args = ['plugin', subcommand, PACKAGE];

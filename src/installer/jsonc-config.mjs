@@ -1,5 +1,5 @@
 import { mkdir, rename, rm, lstat, open, link } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
@@ -284,15 +284,19 @@ async function readBoundedRegularFile(file, maximum) {
   try {
     const opened=await handle.stat();
     if (!opened.isFile() || opened.size>maximum) throw new Error('File is not a regular bounded file: '+file);
-    const bytes=Buffer.allocUnsafe(maximum+1);
+    const chunks=[];
     let offset=0;
-    while(offset<bytes.length){
-      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
+    // Small config files should not allocate the full 16 MiB allowance
+    // on every snapshot comparison. Still detect concurrent growth.
+    while(offset<=maximum){
+      const chunk=Buffer.allocUnsafe(Math.min(65536,maximum+1-offset));
+      const {bytesRead}=await handle.read(chunk,0,chunk.length,offset);
       if(!bytesRead)break;
+      chunks.push(chunk.subarray(0,bytesRead));
       offset+=bytesRead;
     }
     if(offset>maximum)throw new Error('File grew beyond '+maximum+' bytes: '+file);
-    return bytes.subarray(0,offset);
+    return Buffer.concat(chunks,offset);
   } finally {await handle.close();}
 }
 
@@ -363,7 +367,7 @@ async function acquireConfigEditLease(directory) {
   };
 }
 
-export async function changeConfigFile({ configPath = defaultConfigPath(), action, dryRun = false } = {}) {
+export async function changeConfigFile({ configPath = defaultConfigPath(), action, dryRun = false, requireSingleConfig = false } = {}) {
   let original = '';
   let exists = true;
   try {
@@ -385,6 +389,20 @@ export async function changeConfigFile({ configPath = defaultConfigPath(), actio
   // Detect external edits before replacing the config; the backup is the
   // exact snapshot used to compute the change, not a later version of it.
   const assertUnchanged = async () => {
+    // The auto-selection performed by the CLI happened before our lease.
+    // Recheck the alternate dialect before publishing, not only before
+    // acquiring the lock. An explicit --config selection is different.
+    if (requireSingleConfig) {
+      const name=basename(configPath).toLowerCase();
+      const other=name==="opencode.jsonc"?"opencode.json":name==="opencode.json"?"opencode.jsonc":undefined;
+      if (other) {
+        const sibling=join(dirname(configPath),other);
+        let present=false;
+        try { await lstat(sibling); present=true; }
+        catch(error) { if(error.code!=="ENOENT")throw error; }
+        if(present)throw new Error("Another OpenCode config now exists: "+sibling+". Select --config PATH explicitly; no config was replaced.");
+      }
+    }
     try {
       const info = await lstat(configPath);
       if (!exists || !info.isFile() || info.isSymbolicLink() ||
