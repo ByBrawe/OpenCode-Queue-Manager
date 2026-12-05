@@ -15,7 +15,6 @@ import {
   sameAdmissionReceipt,
   validQueueAdmission,
   assertNativeInbox,
-  assertNativeMutationResponse,
   awaitQueueRequest,
   deleteAt,
   editAt,
@@ -23,7 +22,6 @@ import {
   matchesQueueAdmission,
   findQueueAdmission,
   isCancelableUserPrompt,
-  sameCancelablePrompt,
   snapshotCancelablePrompts,
   cancelConfirmedPrompts,
   moveAt,
@@ -559,13 +557,14 @@ export default Plugin.define({
         if (confirmed) {
           try {
             if (sessionID() !== id) return;
-            const live = await listNative(id);
-            if (sessionID() !== id) return;
-            if (!live.some((row) => sameCancelablePrompt(expected,row))) {
-              message("Pending item changed","The selected item changed or is no longer pending; no cancellation was sent.");
-              continue;
-            }
-            assertNativeMutationResponse(await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }),id));
+            const outcome=await cancelConfirmedPrompts({
+              items:[expected],sessionID:id,
+              list:()=>listNative(id),
+              cancel:(target:typeof expected)=>nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({sessionID:id,inboxID:target.id},{signal}),id),
+              shouldContinue:()=>sessionID()===id,
+            });
+            if(sessionID()!==id)return;
+            if(outcome.skipped)message("Pending item changed","The selected item changed or is no longer pending; no cancellation was sent.");
             await syncPending(id);
           } catch (error) {
             if(sessionID()===id){

@@ -263,7 +263,12 @@ const CANCEL_NOT_STARTED = Symbol("queue-manager-cancel-not-started");
  * authorize a cancellation. No retry of an uncertain mutation.
  */
 async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldContinue=()=>true, onProgress=()=>{}}) {
-  const progress={processed:0,acknowledged:0,skipped:0,total:items.length};
+  if (!Array.isArray(items)) throw new Error("Invalid confirmed cancellation selection.");
+  // Freeze the authorized selection before any host await. A caller may
+  // retain and mutate its array or objects while a request is pending.
+  const confirmed=snapshotCancelablePrompts(items);
+  if(confirmed.length!==items.length)throw new Error("Invalid confirmed cancellation selection.");
+  const progress={processed:0,acknowledged:0,skipped:0,total:confirmed.length};
   let live=new Map(),checkedAt=0,refreshed=false;
   const refresh=async()=>{
     const rows=assertNativeInbox(await list(),sessionID);
@@ -272,12 +277,12 @@ async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldCon
     refreshed=true;
   };
   const ids=new Set();
-  for (const item of items) {
+  for (const item of confirmed) {
     if (!isCancelableUserPrompt(item) || item.sessionID!==sessionID ||
         typeof item.id!=="string" || !item.id || ids.has(item.id)) throw new Error("Invalid confirmed cancellation selection.");
     ids.add(item.id);
   }
-  for (const item of items) {
+  for (const item of confirmed) {
     if (!shouldContinue()) break;
     let readForThisTarget=false;
     if (!refreshed || progress.processed%20===0 || Date.now()-checkedAt>=5000 || Date.now()<checkedAt) {
@@ -289,11 +294,12 @@ async function cancelConfirmedPrompts({items, sessionID, list, cancel, shouldCon
       if (!readForThisTarget) await refresh();
       if (!shouldContinue()) break;
       if (sameCancelablePrompt(item,live.get(item.id))) {
+        const targetID=item.id;
         const response=await cancel(item);
         if (response===CANCEL_NOT_STARTED) break;
         assertNativeMutationResponse(response);
         progress.acknowledged++;
-        live.delete(item.id);
+        live.delete(targetID);
       } else progress.skipped++;
     } else progress.skipped++;
     progress.processed++;
@@ -359,13 +365,20 @@ async function findQueueAdmission(client, reservation, options = {}) {
   // Keep one immutable lookup identity even if a caller updates its own
   // receipt while the asynchronous reads are pending.
   const saved={sessionID:reservation.sessionID,id:reservation.id,text:reservation.text};
-  const input={sessionID:saved.sessionID};
+  const requestOptions={...options};
+  const signal=requestOptions.signal;
   const assertActive=()=>{
-    if (options.signal?.aborted) throw new Error("Admission verification was cancelled.");
+    if (signal?.aborted) throw new Error("Admission verification was cancelled.");
+  };
+  const read=async(request)=>{
+    assertActive();
+    const response=signal?await awaitQueueRequest(signal,request):await request();
+    assertActive();
+    return response;
   };
   const pendingMatch=async()=>{
     assertActive();
-    const pending=await client.session.inbox.list(input,options);
+    const pending=await read(()=>client.session.inbox.list({sessionID:saved.sessionID},{...requestOptions}));
     assertActive();
     const items=assertNativeInbox(pending,saved.sessionID);
     const queued=items.find(item=>item?.id===saved.id);
@@ -379,7 +392,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     assertActive();
     let response;
     try {
-      response=await client.session.message.get({...input,messageID:saved.id},options);
+      response=await read(()=>client.session.message.get({sessionID:saved.sessionID,messageID:saved.id},{...requestOptions}));
     } catch(error) {
       assertActive();
       if (isExactMissing(error?.data??error)) return false;
