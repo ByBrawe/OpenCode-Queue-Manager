@@ -193,7 +193,12 @@ export function isCancelableUserPrompt(item) {
   // dedicated Goal/Loop admission ID namespaces are also protected.
   if (/^msg_(?:loop|goal)(?:_|$)/i.test(item.id)) return false;
   if (typeof item.payload?.text !== "string") return false;
-  const metadata = item.payload.metadata;
+  return userMetadataAllowed(item.payload.metadata);
+}
+
+// Apply the same protection to the inbox and delivered history. A receipt
+// marker does not make an autonomous Goal or Automation input ours.
+function userMetadataAllowed(metadata) {
   if (metadata != null && (typeof metadata !== "object" || Array.isArray(metadata))) return false;
   // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
   if (metadata?.source === "goal") return false;
@@ -364,6 +369,7 @@ export async function findQueueAdmission(client, reservation, options = {}) {
     const message=response?.data??response;
     if (message?.id!==saved.id || (message.sessionID!==undefined && message.sessionID!==saved.sessionID) ||
         message.type!=="user" || message.text!==saved.text ||
+        !userMetadataAllowed(message.metadata) ||
         message.metadata?.opencode_queue_manager_admission!==saved.id) {
       throw new Error("Reserved ID belongs to an unexpected delivered message.");
     }

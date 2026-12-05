@@ -604,7 +604,16 @@ export default Plugin.define({
       try {
         for (;;) {
           if (sessionID() !== id) return;
-          const draftCount = entries(id).length;
+          // A corrupt local store must not hide the independently owned
+          // native inbox. Keep all local editing and publishing unavailable.
+          let draftRows: string[] | undefined;
+          let receipt: Admission | undefined;
+          try {
+            draftRows=entries(id);
+            const saved=drafts.admissions?.[id];
+            receipt=saved?{...saved}:undefined;
+          } catch { draftRows=undefined; receipt=undefined; }
+          const draftCount=draftRows?.length ?? "?";
           let pendingCount: number | string = "?";
           try {
             pendingCount = (await listNative(id)).length;
@@ -612,21 +621,42 @@ export default Plugin.define({
             // Local drafts remain usable if the native inbox is temporarily unavailable.
           }
           if (sessionID() !== id) return;
-          const item = await choose(`Queue Manager | ${draftCount} drafts | ${pendingCount} native pending`, [
-            { title: "Repeat 10 / 25 / 50 / 100 / 200 / custom", value: "repeat" },
-            { title: "Add one draft message", value: "one" },
-            { title: "Import lines from .txt", value: "import" },
-            { title: `Manage draft list (${draftCount}) - edit, reorder, delete`, value: "drafts" },
-            { title: "Reverse / sort draft list", value: "sort" },
-            { title: `Publish drafts to OpenCode native queue (${draftCount})${drafts.admissions?.[id] ? " / retry reserved ID" : ""}`, value: "publish" },
-            ...(drafts.admissions?.[id] ? [{title:"Verify saved admission (no resend)",value:"verify-admission"},...(drafts.admissions[id].sessionID===id&&drafts.admissions[id].text===entries(id)[0]?[{title:"Keep draft / clear missing receipt",value:"keep-draft"}]:[]),{title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"}] : []),
-            { title: `View / cancel native pending messages (${pendingCount})`, value: "native" },
-            { title: "Clear draft list", value: "clear-drafts" },
-            { title: "Clear native queued user prompts", value: "clear-native" },
-            { title: "Close", value: "exit" },
-          ]);
+          const options: MenuOption[] = [];
+          if (draftRows === undefined) {
+            options.push({title:"Draft storage unavailable - details",value:"draft-storage-error"});
+          } else {
+            // A saved admission freezes the local list until explicitly
+            // reconciled. Keep verification/recovery separate from resend.
+            if (!receipt) {
+              options.push(
+                {title:"Repeat 10 / 25 / 50 / 100 / 200 / custom",value:"repeat"},
+                {title:"Add one draft message",value:"one"},
+                {title:"Import lines from .txt",value:"import"},
+                {title:`Manage draft list (${draftCount}) - edit, reorder, delete`,value:"drafts"},
+                {title:"Reverse / sort draft list",value:"sort"},
+                {title:"Clear draft list",value:"clear-drafts"}
+              );
+            }
+            const matchesFirst=receipt?.sessionID===id && receipt.text===draftRows[0];
+            if (draftRows.length && (!receipt || matchesFirst)) {
+              options.push({title:`Publish drafts to OpenCode native queue (${draftCount})${receipt?" / retry reserved ID":""}`,value:"publish"});
+            }
+            if (receipt) {
+              options.push({title:"Verify saved admission (no resend)",value:"verify-admission"});
+              if (matchesFirst) options.push({title:"Keep draft / clear missing receipt",value:"keep-draft"});
+              options.push({title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"});
+            }
+          }
+          options.push(
+            {title:`View / cancel native pending messages (${pendingCount})`,value:"native"},
+            {title:"Clear native queued user prompts",value:"clear-native"},
+            {title:"Close",value:"exit"}
+          );
+          const item = await choose(`Queue Manager | ${draftCount} drafts | ${pendingCount} native pending`,options);
           if (!item || item === "exit" || sessionID() !== id) return;
+          if (!options.some(option=>option.value===item)) continue;
           try {
+          if (item === "draft-storage-error") await ctx.ui.dialog.alert({title:"Draft storage unavailable",message:"Saved drafts or admission records could not be read safely. No local data was modified. Native inbox review and cancellation remain available. Inspect the store before editing or publishing."});
           if (item === "repeat") await createRepeated(id);
           if (item === "one") await addOne(id);
           if (item === "import") await importFile(id);
