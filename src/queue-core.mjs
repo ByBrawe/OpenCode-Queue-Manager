@@ -11,7 +11,7 @@ export const MAX_DRAFT_BYTES = 16 * 1024 * 1024;
  * Return a detached snapshot so callers cannot modify store-owned arrays.
  */
 export function snapshotDraftRows(rows) {
-  if (!Array.isArray(rows) || rows.some(value=>typeof value!=="string")) {
+  if (!Array.isArray(rows) || Array.from(rows).some(value=>typeof value!=="string")) {
     throw new Error("Draft storage is invalid; preserve the saved data and inspect the store before editing.");
   }
   return [...rows];
@@ -19,7 +19,7 @@ export function snapshotDraftRows(rows) {
 
 export function sameDraftRows(expected, actual) {
   return Array.isArray(expected) && Array.isArray(actual) &&
-    expected.length===actual.length && expected.every((value,index)=>typeof value==="string" && value===actual[index]);
+    expected.length===actual.length && Array.from(expected).every((value,index)=>typeof value==="string" && value===actual[index]);
 }
 
 /** Bound aggregate UTF-8 draft text (including repeated entries). Old

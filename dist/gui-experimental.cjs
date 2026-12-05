@@ -17,7 +17,7 @@ const MAX_DRAFT_BYTES = 16 * 1024 * 1024;
  * Return a detached snapshot so callers cannot modify store-owned arrays.
  */
 function snapshotDraftRows(rows) {
-  if (!Array.isArray(rows) || rows.some(value=>typeof value!=="string")) {
+  if (!Array.isArray(rows) || Array.from(rows).some(value=>typeof value!=="string")) {
     throw new Error("Draft storage is invalid; preserve the saved data and inspect the store before editing.");
   }
   return [...rows];
@@ -25,7 +25,7 @@ function snapshotDraftRows(rows) {
 
 function sameDraftRows(expected, actual) {
   return Array.isArray(expected) && Array.isArray(actual) &&
-    expected.length===actual.length && expected.every((value,index)=>typeof value==="string" && value===actual[index]);
+    expected.length===actual.length && Array.from(expected).every((value,index)=>typeof value==="string" && value===actual[index]);
 }
 
 /** Bound aggregate UTF-8 draft text (including repeated entries). Old
@@ -1831,6 +1831,7 @@ const fallback = {
     "error.draftBytes": "Draft text exceeds 16 MiB per session. Remove or send existing drafts first.",
     "error.messageEmpty": "Message cannot be blank.",
     "error.draftsLoading": "Drafts are still loading. Try again.",
+    "error.draftsInvalid": "Draft storage is invalid. Saved data has been preserved. Inspect the store before editing or sending.",
     "error.sessionChanged": "Session changed; stopped sending.",
     "error.draftsChanged": "Draft list changed during sending; stopped.",
     "error.draftCheckpoint": "Local draft update was not confirmed. Reopen the list before retrying.",
@@ -1890,6 +1891,7 @@ const fallback = {
     "error.draftBytes": "Oturumun taslak metinleri 16 MiB sınırını aşıyor. Önce mevcut taslakları sil veya gönder.",
     "error.messageEmpty": "Mesaj boş olamaz.",
     "error.draftsLoading": "Taslaklar henüz yüklenmedi; yeniden dene.",
+    "error.draftsInvalid": "Taslak depolaması geçersiz. Kayıtlı veri korundu. Düzenlemeden veya göndermeden önce depolamayı incele.",
     "error.sessionChanged": "Oturum değişti; gönderim durduruldu.",
     "error.draftsChanged": "Taslak gönderim sırasında değişti; gönderim durduruldu.",
     "error.draftCheckpoint": "Yerel taslak güncellemesi doğrulanamadı. Tekrar denemeden önce listeyi yeniden aç.",
@@ -1969,7 +1971,7 @@ const { Plugin, Panel, Command, Style, MenuItem } = require("@opencode/plugin/gu
 const { Schema } = require("effect");
 const { batch, createEffect, createMemo, createSignal, onCleanup } = require("solid-js");
 const { shiftSelected, moveSelectedToEdge, dropSelected } = __oqmOrder;
-const { MAX_IMPORT_BYTES, draftPayloadFits, sameDraftRows, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
+const { MAX_IMPORT_BYTES, draftPayloadFits, snapshotDraftRows, sameDraftRows, sameAdmissionReceipt, awaitQueueRequest, assertNativeInbox, assertNativeMutationResponse, isCancelableUserPrompt, sameCancelablePrompt, snapshotCancelablePrompts, cancelConfirmedPrompts, CANCEL_NOT_STARTED, reserveQueueMessage, matchesQueueAdmission, findQueueAdmission } = __oqmCore;
 const { LANGUAGE_OPTIONS, MESSAGES, isRtl, resolveLocale, translate } = __oqmI18n;
 
 const MAX_REPEAT = 500;
@@ -2158,12 +2160,28 @@ function QueueView(ctx, props) {
   const sameRows = sameDraftRows;
   const assertDraftScope = (ref, snapshot) => {
     if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-    if (snapshot && !sameRows(snapshot, current())) throw new Error(t("error.draftsChanged"));
+    const rows=current();
+    if (snapshot && !sameRows(snapshot, rows)) throw new Error(t("error.draftsChanged"));
   };
   let dragged = null;
   let highlightedDrop = null;
-  const current = () => [...(draftStore().value?.items ?? [])];
-  const admission = () => draftStore().value?.admission;
+  const validateDraftValue = value => {
+    const invalid=()=>new Error(t("error.draftsInvalid"));
+    if (!value || typeof value!=="object" || Array.isArray(value)) throw invalid();
+    let rows;
+    try { rows=snapshotDraftRows(value.items); } catch { throw invalid(); }
+    const receipt=value.admission;
+    if (receipt!==undefined && (!receipt || typeof receipt!=="object" || Array.isArray(receipt) ||
+        typeof receipt.id!=="string" || !receipt.id || typeof receipt.sessionID!=="string" ||
+        !receipt.sessionID || typeof receipt.text!=="string" || !receipt.text.trim())) throw invalid();
+    return {rows,receipt:receipt===undefined?undefined:{id:receipt.id,sessionID:receipt.sessionID,text:receipt.text}};
+  };
+  const readDraftState = (store=draftStore()) => {
+    if (!store.ready()) throw new Error(t("error.draftsLoading"));
+    return validateDraftValue(store.value);
+  };
+  const current = () => readDraftState().rows;
+  const admission = () => readDraftState().receipt;
   const mutateDrafts = (ref, store, expected, mutate) => {
     if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
     if (!store.ready()) throw new Error(t("error.draftsLoading"));
@@ -2173,7 +2191,9 @@ function QueueView(ctx, props) {
     let live = true;
     try {
       store.update((draft) => {
-        if (!live || !sameSession(ref) || !sameRows(expected, draft.items)) return;
+        if (!live || !sameSession(ref)) return;
+        const snapshot=validateDraftValue(draft);
+        if (!sameRows(expected,snapshot.rows)) return;
         mutate(draft);
         applied = true;
       });
@@ -2388,9 +2408,10 @@ function QueueView(ctx, props) {
     if (!ref?.connected || !sameSession(ref)) return;
     const store = draftStore();
     if (!store.ready()) return;
-    const rows = [...(store.value?.items ?? [])];
+    const initial=readDraftState(store);
+    const rows=initial.rows;
     if (!rows.length) return;
-    const initialAdmission=store.value?.admission ? {...store.value.admission} : undefined;
+    const initialAdmission=initial.receipt;
     const selectedLimit=sendLimit.value;
     const limit=selectedLimit==="all"?rows.length:Math.min(rows.length,Number(selectedLimit));
     if(!Number.isSafeInteger(limit)||limit<1)return;
@@ -2408,7 +2429,7 @@ function QueueView(ctx, props) {
       while (sent < limit && !stopSending()) {
         // Do not accidentally send into a different routed session.
         if (!sameSession(ref)) throw new Error(t("error.sessionChanged"));
-        const currentRows = [...(store.value?.items ?? [])];
+        const currentRows=readDraftState(store).rows;
         if (!store.ready() || currentRows.length !== rows.length - sent || currentRows.some((value, index) => value !== rows[sent + index])) throw new Error(t("error.draftsChanged"));
 
         let receipt, retrying=false;
@@ -2808,7 +2829,19 @@ function QueueView(ctx, props) {
     nativeSection.hidden = active !== "native";
   });
   createEffect(() => {
-    const rows = current();
+    const ready=draftStore().ready();
+    let snapshot, invalid=false;
+    if (ready) {
+      try { snapshot=readDraftState(); } catch { invalid=true; }
+    }
+    const rows=snapshot?.rows ?? [];
+    const unavailable=!ready||invalid;
+    // Keep native queue controls usable even when the local draft store is
+    // corrupt. Only the draft entry/edit/publish controls become unavailable.
+    repeatSection.inert=unavailable;
+    pasteSection.inert=unavailable;
+    tools.inert=unavailable;
+    selectTools.inert=unavailable;
     // Index selections must not survive an externally replaced/reordered list.
     const changed=lastDraftRows&&!sameRows(lastDraftRows,rows);
     lastDraftRows=rows;
@@ -2819,30 +2852,31 @@ function QueueView(ctx, props) {
     const pageIndex = Math.max(0, Math.min(page(), pages - 1));
     const visible = all.slice(pageIndex * PER_PAGE, (pageIndex + 1) * PER_PAGE);
     const chosen = new Set(selected());
-    const pendingReceipt=admission();
-    const isBusy = busy() || !!pendingReceipt;
+    const pendingReceipt=snapshot?.receipt;
+    const isBusy = busy() || !!pendingReceipt || unavailable;
     verifyButton.hidden=!pendingReceipt;
-    verifyButton.disabled=busy()||!draftStore().ready()||!scopeRef()?.connected;
+    verifyButton.disabled=busy()||unavailable||!scopeRef()?.connected;
     keepDraftButton.hidden=!pendingReceipt||pendingReceipt.sessionID!==scopeRef()?.id||pendingReceipt.text!==rows[0];
-    keepDraftButton.disabled=busy()||!draftStore().ready()||!scopeRef()?.connected;
+    keepDraftButton.disabled=busy()||unavailable||!scopeRef()?.connected;
     resolveButton.hidden=!pendingReceipt;
-    resolveButton.disabled=busy()||!draftStore().ready();
-    sendButton.disabled=busy() || !draftStore().ready() || !rows.length || !scopeRef()?.connected;
-    sendLimit.disabled=busy();
+    resolveButton.disabled=busy()||unavailable;
+    sendButton.disabled=busy() || unavailable || !rows.length || !scopeRef()?.connected;
+    sendLimit.disabled=busy()||unavailable;
     const limit=batchChoice()==="all"?rows.length:Math.min(rows.length,Number(batchChoice()));
     sendButton.textContent=limit>=rows.length?t("sendAll"):t("sendBatch",{count:limit});
     admissionBanner.hidden=!pendingReceipt;
     admissionBanner.textContent=pendingReceipt ? t("retryAdmission")+" "+pendingReceipt.id : "";
-    countLabel.textContent = `${rows.length} ${t("draftWord")} / ${nativeReady()?native().length:"?"} ${t("pendingWord")}`;
+    countLabel.textContent = `${unavailable?"?":rows.length} ${t("draftWord")} / ${nativeReady()?native().length:"?"} ${t("pendingWord")}`;
     selectCount.textContent = `${chosen.size} ${t("selectedWord")} / ${all.length} ${t("matchedWord")}`;
     for (const action of bulkButtons) action.disabled = isBusy || chosen.size === 0;
     pageLabel.textContent = `${pageIndex + 1}/${pages} ${t("pageWord")}`;
     wipe(draftList);
-    if (!draftStore().ready()) draftList.append(element("div", "oqm-item oqm-muted", t("loadingDraft")));
+    if (invalid) draftList.append(element("div", "oqm-item oqm-muted", t("error.draftsInvalid")));
+    else if (!ready) draftList.append(element("div", "oqm-item oqm-muted", t("loadingDraft")));
     else if (!visible.length) draftList.append(element("div", "oqm-item oqm-muted", t("emptyDraft")));
     const renderedScope=scopeRef();
     for (const row of visible) {
-      const freshRow=()=>sameSession(renderedScope)&&sameRows(rows,current())&&!busy()&&!admission();
+      const freshRow=()=>{ try { return sameSession(renderedScope)&&sameRows(rows,current())&&!busy()&&!admission(); } catch { return false; } };
       const item = element("div", "oqm-item");
       item.setAttribute("role", "listitem");
       item.setAttribute("aria-selected", String(chosen.has(row.index)));
