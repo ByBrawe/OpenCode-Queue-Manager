@@ -5,6 +5,7 @@
  */
 import { Plugin } from "@opencode/plugin/tui";
 import { open, stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { resolve } from "node:path";
 import {
   MAX_BATCH,
@@ -210,23 +211,34 @@ export default Plugin.define({
       message("Draft ready", `${count} items added. Use 'Publish drafts' to send them to the native queue.`);
     }
 
-    async function readImportFile(filename: string): Promise<string> {
+    async function readImportFile(filename: string, signal: AbortSignal): Promise<string> {
+      const assertActive=()=>{ if(signal.aborted) throw new Error("Import cancelled or timed out."); };
+      const sameFile=(a:Stats,b:Stats)=>a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs;
+      assertActive();
       const initial = await stat(filename);
+      assertActive();
       if (!initial.isFile()) throw new Error("Choose a regular text file.");
       if (initial.size > MAX_IMPORT_BYTES) throw new Error("Import exceeds the 4 MiB size limit.");
       const handle = await open(filename,"r");
       try {
+        assertActive();
         const info=await handle.stat();
         if(!info.isFile()||info.size>MAX_IMPORT_BYTES)throw new Error("Choose a regular text file no larger than 4 MiB.");
+        if(!sameFile(initial,info))throw new Error("Import file changed during open; choose it again.");
+        assertActive();
         // The file can grow after stat; never read more than the cap plus one.
         const bytes=Buffer.allocUnsafe(MAX_IMPORT_BYTES+1);
         let offset=0;
         while(offset<bytes.length){
+          assertActive();
           const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset);
+          assertActive();
           if(!bytesRead)break;
           offset+=bytesRead;
         }
         if(offset>MAX_IMPORT_BYTES)throw new Error("Import exceeds the 4 MiB size limit.");
+        if(offset!==info.size||!sameFile(info,await handle.stat())||!sameFile(info,await stat(filename)))throw new Error("Import file changed during reading; choose it again.");
+        assertActive();
         try { return new TextDecoder("utf-8",{fatal:true}).decode(bytes.subarray(0,offset)); }
         catch { throw new Error("Import must be a valid UTF-8 text file."); }
       }finally{await handle.close();}
@@ -238,7 +250,7 @@ export default Plugin.define({
       try {
         const path = resolve(filename.replace(/^~(?=[/\\])/, process.env.HOME ?? process.env.USERPROFILE ?? "~"));
         if(sessionID()!==id)return;
-        const content = await readImportFile(path);
+        const content = await boundedManagerRequest(15000,signal=>readImportFile(path,signal));
         if(sessionID()!==id)return;
         const lines = parseMessageLines(content);
         const ok = await ctx.ui.dialog.confirm({
@@ -251,7 +263,7 @@ export default Plugin.define({
         if(sessionID()!==id)return;
         message("Imported", `${lines.length} messages staged. Nothing has been submitted to OpenCode yet.`);
       } catch (error) {
-        await reportError(error);
+        if(sessionID()===id) await reportError(error);
       }
     }
 

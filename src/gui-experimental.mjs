@@ -425,20 +425,24 @@ function QueueView(ctx, props) {
     const ref = scopeRef();
     if (!file || busy() || !sameSession(ref)) return;
     setBusy(true);
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),15000);
+    operationControllers.add(controller);
     try {
       if(file.size>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
       // Keep the scope locked while reading. A second file or publish
       // cannot overtake this import, and a stale read cannot stage drafts.
-      const bytes=await file.arrayBuffer();
-      if(!sameSession(ref))return;
+      const bytes=await awaitQueueRequest(controller.signal,()=>file.slice(0,MAX_IMPORT_BYTES+1).arrayBuffer());
+      if(!sameSession(ref)||controller.signal.aborted)return;
       if(bytes.byteLength>MAX_IMPORT_BYTES)throw Error(t("error.importSize"));
+      if(bytes.byteLength!==file.size)throw Error(t("error.importEncoding"));
       let raw;
       try {raw=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}
       catch {throw Error(t("error.importEncoding"));}
       stageLines(raw,ref);
     }
     catch (err) { if (sameSession(ref)) error(err); }
-    finally { if(sameSession(ref))setBusy(false); }
+    finally { clearTimeout(timeout);operationControllers.delete(controller);if(sameSession(ref))setBusy(false); }
   }
   async function publish() {
     if (busy()) return;
@@ -926,8 +930,8 @@ function QueueView(ctx, props) {
       const item = element("div", "oqm-item");
       item.setAttribute("role", "listitem");
       item.setAttribute("aria-selected", String(chosen.has(row.index)));
-      item.addEventListener("dragover", (event) => previewDrop(event, item));
-      item.addEventListener("drop", (event) => dropOn(event, row.index, item));
+      item.addEventListener("dragover", (event) => {if(freshRow())previewDrop(event,item);});
+      item.addEventListener("drop", (event) => {if(freshRow())dropOn(event,row.index,item);});
       item.addEventListener("dragleave", () => { if (highlightedDrop === item) clearDropMarker(); });
       const check = input("checkbox", "", ""); check.checked = chosen.has(row.index); check.disabled = isBusy;
       check.setAttribute("aria-label", `#${row.index + 1} ${t("selectedWord")}`);
