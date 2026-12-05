@@ -130,12 +130,12 @@ export default Plugin.define({
       return response;
     }
 
-    async function syncPending(id: string) {
+    async function syncPending(id: string, acknowledged = true) {
       // Refresh is presentation-only; a lost UI sync must not turn a committed
       // admission/cancel acknowledgement into a false mutation failure.
       if(sessionID()!==id)return;
       try { await nativeRequest(10000,async () => { await ctx.data.session.pending.sync(id); },id); }
-      catch { if(sessionID()===id) message("Refresh pending", "Native operation was acknowledged; the terminal queue display could not be refreshed."); }
+      catch { if(sessionID()===id) message("Refresh pending", acknowledged ? "Native operation was acknowledged; the terminal queue display could not be refreshed." : "Native state is uncertain and the terminal queue display could not be refreshed. Reopen the original session."); }
     }
 
     async function listNative(id: string) {
@@ -556,11 +556,17 @@ export default Plugin.define({
             if (sessionID() !== id) return;
             const live = await listNative(id);
             if (sessionID() !== id) return;
-            if (!live.some((row) => sameCancelablePrompt(expected,row))) continue;
+            if (!live.some((row) => sameCancelablePrompt(expected,row))) {
+              message("Pending item changed","The selected item changed or is no longer pending; no cancellation was sent.");
+              continue;
+            }
             assertNativeMutationResponse(await nativeRequest(20000,signal=>ctx.client.session.inbox.cancel({ sessionID: id, inboxID: item.id }, { signal }),id));
             await syncPending(id);
           } catch (error) {
-            await reportError(error);
+            if(sessionID()===id){
+              await syncPending(id,false);
+              if(sessionID()===id)await reportError(error);
+            }
           }
         }
       }
@@ -593,7 +599,8 @@ export default Plugin.define({
       } catch (error) {
         if(sessionID()===id){
           message("Partial clear", `${done} cancellation requests acknowledged before an uncertain result.`);
-          await reportError(error);
+          await syncPending(id,false);
+          if(sessionID()===id)await reportError(error);
         }
       }
     }

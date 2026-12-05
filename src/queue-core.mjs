@@ -172,17 +172,34 @@ export async function awaitQueueRequest(signal, request) {
  */
 export function assertNativeInbox(response, sessionID) {
   assertNativeMutationResponse(response);
-  const items=Array.isArray(response) ? response : response?.data;
+  const items=Array.isArray(response)?response:response?.data;
   if (!Array.isArray(items)) throw new Error("Invalid native inbox response.");
-  const ids = new Set();
-  for (const item of items) {
-    if (!item || typeof item !== "object" || item.sessionID !== sessionID ||
-        typeof item.id !== "string" || !item.id || typeof item.type !== "string" || ids.has(item.id)) {
-      throw new Error("Native inbox contains invalid or ambiguous session items.");
+  const validate=rows=>{
+    const ids=new Set();
+    for(const item of rows){
+      if(!item||typeof item!=="object"||Array.isArray(item)||item.sessionID!==sessionID||
+          typeof item.id!=="string"||!item.id||typeof item.type!=="string"||ids.has(item.id)){
+        throw new Error("Native inbox contains invalid or ambiguous session items.");
+      }
+      ids.add(item.id);
     }
-    ids.add(item.id);
-  }
-  return items;
+  };
+  validate(items);
+  // Host clients may recycle mutable item references. A UI selection must
+  // retain the displayed payload, not track a subsequently mutated object.
+  let snapshot;
+  try {
+    snapshot=typeof globalThis.structuredClone==="function"
+      ?globalThis.structuredClone(items):JSON.parse(JSON.stringify(items));
+    validate(snapshot);
+  } catch {throw new Error("Native inbox snapshot could not be copied safely.");}
+  if(snapshot.length!==items.length||snapshot.some((copy,index)=>{
+    const original=items[index];
+    const cancelable=isCancelableUserPrompt(original);
+    return copy.id!==original.id||copy.type!==original.type||copy.delivery!==original.delivery||
+      isCancelableUserPrompt(copy)!==cancelable||(cancelable&&!sameCancelablePrompt(original,copy));
+  }))throw new Error("Native inbox changed while capturing the displayed snapshot.");
+  return snapshot;
 }
 
 // Native inbox control must not cancel autonomous Goal/Loop inputs or non-user work.
