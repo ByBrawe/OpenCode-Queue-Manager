@@ -358,6 +358,9 @@ export default Plugin.define({
       const snapshot = entries(id);
       if (!snapshot.length) return;
       const previous = drafts.admissions?.[id] ? {...drafts.admissions[id]} : undefined;
+      if (previous && (previous.sessionID!==id || previous.text!==snapshot[0])) {
+        throw new Error("Saved admission does not match the first draft. Review/resolve the receipt without resending.");
+      }
       const choice=await choose("Messages in this batch",[{title:`All ${snapshot.length} drafts`,value:"all"},...[25,50,100,200].filter(n=>n<snapshot.length).map(n=>({title:`First ${n} drafts`,value:String(n)}))]);
       if(!choice||sessionID()!==id)return;
       const limit=choice==="all"?snapshot.length:Number(choice);
@@ -642,7 +645,7 @@ export default Plugin.define({
               options.push({title:`Publish drafts to OpenCode native queue (${draftCount})${receipt?" / retry reserved ID":""}`,value:"publish"});
             }
             if (receipt) {
-              options.push({title:"Verify saved admission (no resend)",value:"verify-admission"});
+              if (receipt.sessionID===id) options.push({title:"Verify saved admission (no resend)",value:"verify-admission"});
               if (matchesFirst) options.push({title:"Keep draft / clear missing receipt",value:"keep-draft"});
               options.push({title:"Resolve uncertain admission / discard local first draft",value:"resolve-admission"});
             }

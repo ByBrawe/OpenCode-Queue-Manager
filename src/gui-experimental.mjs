@@ -450,6 +450,10 @@ function QueueView(ctx, props) {
     const rows=initial.rows;
     if (!rows.length) return;
     const initialAdmission=initial.receipt;
+    if (initialAdmission && (initialAdmission.sessionID!==ref.id || initialAdmission.text!==rows[0])) {
+      error(new Error(t("resolveMismatchedAdmission")));
+      return;
+    }
     const selectedLimit=sendLimit.value;
     const limit=selectedLimit==="all"?rows.length:Math.min(rows.length,Number(selectedLimit));
     if(!Number.isSafeInteger(limit)||limit<1)return;
@@ -876,10 +880,11 @@ function QueueView(ctx, props) {
     const unavailable=!ready||invalid;
     // Keep native queue controls usable even when the local draft store is
     // corrupt. Only the draft entry/edit/publish controls become unavailable.
-    repeatSection.inert=unavailable;
-    pasteSection.inert=unavailable;
-    tools.inert=unavailable;
-    selectTools.inert=unavailable;
+    const draftLocked=unavailable||!!snapshot?.receipt||busy();
+    repeatSection.inert=draftLocked;
+    pasteSection.inert=draftLocked;
+    tools.inert=draftLocked;
+    selectTools.inert=draftLocked;
     // Index selections must not survive an externally replaced/reordered list.
     const changed=lastDraftRows&&!sameRows(lastDraftRows,rows);
     lastDraftRows=rows;
@@ -891,19 +896,21 @@ function QueueView(ctx, props) {
     const visible = all.slice(pageIndex * PER_PAGE, (pageIndex + 1) * PER_PAGE);
     const chosen = new Set(selected());
     const pendingReceipt=snapshot?.receipt;
+    const scope=scopeRef();
+    const mismatch=!!pendingReceipt&&(pendingReceipt.sessionID!==scope?.id||pendingReceipt.text!==rows[0]);
     const isBusy = busy() || !!pendingReceipt || unavailable;
     verifyButton.hidden=!pendingReceipt;
-    verifyButton.disabled=busy()||unavailable||!scopeRef()?.connected;
+    verifyButton.disabled=busy()||unavailable||!scope?.connected||pendingReceipt?.sessionID!==scope?.id;
     keepDraftButton.hidden=!pendingReceipt||pendingReceipt.sessionID!==scopeRef()?.id||pendingReceipt.text!==rows[0];
     keepDraftButton.disabled=busy()||unavailable||!scopeRef()?.connected;
     resolveButton.hidden=!pendingReceipt;
     resolveButton.disabled=busy()||unavailable;
-    sendButton.disabled=busy() || unavailable || !rows.length || !scopeRef()?.connected;
-    sendLimit.disabled=busy()||unavailable;
+    sendButton.disabled=busy() || unavailable || mismatch || !rows.length || !scope?.connected;
+    sendLimit.disabled=busy()||unavailable||mismatch;
     const limit=batchChoice()==="all"?rows.length:Math.min(rows.length,Number(batchChoice()));
     sendButton.textContent=limit>=rows.length?t("sendAll"):t("sendBatch",{count:limit});
     admissionBanner.hidden=!pendingReceipt;
-    admissionBanner.textContent=pendingReceipt ? t("retryAdmission")+" "+pendingReceipt.id : "";
+    admissionBanner.textContent=pendingReceipt ? t(mismatch?"resolveMismatchedAdmission":"retryAdmission")+" "+pendingReceipt.id : "";
     countLabel.textContent = `${unavailable?"?":rows.length} ${t("draftWord")} / ${nativeReady()?native().length:"?"} ${t("pendingWord")}`;
     selectCount.textContent = `${chosen.size} ${t("selectedWord")} / ${all.length} ${t("matchedWord")}`;
     for (const action of bulkButtons) action.disabled = isBusy || chosen.size === 0;
@@ -976,12 +983,18 @@ function QueueView(ctx, props) {
     clearNativeSelection.disabled=!chosen.size;
     wipe(nativeList);
     if (!visible.length) nativeList.append(element("div","oqm-item oqm-muted",refreshing?t("loadingNative"):!ready?t("nativeUnknown"):rows.length?t("emptyDraft"):t("emptyNative")));
+    const renderedScope=scopeRef();
     visible.forEach(({row,index:i}) => {
       const item = element("div", "oqm-item");
       if (isCancelableUserPrompt(row)) {
         const check = input("checkbox", "", ""); check.checked = chosen.has(row.id); check.disabled = isBusy;
         check.setAttribute("aria-label", `${t("native")} #${i + 1} ${t("selectedWord")}`);
-        check.addEventListener("change", () => setPendingSelected((was) => check.checked ? [...new Set([...was, row.id])] : was.filter((id) => id !== row.id)));
+        const expected=snapshotCancelablePrompts([row])[0];
+        check.addEventListener("change", () => {
+          if (!sameSession(renderedScope)||!nativeReady()||loading()||busy()||!expected||
+              !sameCancelablePrompt(expected,native().find(item=>item.id===row.id))) return;
+          setPendingSelected(was=>check.checked?[...new Set([...was,row.id])]:was.filter(id=>id!==row.id));
+        });
         item.append(check);
       }
       item.append(element("span", "oqm-index", String(i + 1).padStart(3, "0")));
