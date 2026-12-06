@@ -12,9 +12,9 @@ No manual `npm publish` is required. GitHub Actions `.github/workflows/publish-n
 
 1. A maintainer manually dispatches the publish workflow on `main`.
 2. The manually dispatched workflow installs dependencies, builds and syntax-checks the package. The npm test entrypoint has been retired; these checks do not establish runtime compatibility. Failure stops publication.
-3. The release helper queries the npm registry. Network errors stop publication rather than guessing.
-4. If the current Git SHA was already published, it is **not published again**.
-5. The source version is used when newer than npm's latest version (e.g. `0.3.0` after `0.2.x`). Otherwise, npm's latest stable patch version is increased automatically (e.g. `0.3.0` → `0.3.1`). Major/minor releases require setting the source version deliberately.
+3. The release helper reads the full npm package history, not only the movable `latest` tag. Network errors, malformed history or a missing/invalid/non-stable latest tag stop publication rather than guessing.
+4. If the current Git SHA was already published in any recorded version (or the checkout only synchronizes published metadata), it is **not published again**, even after a dist-tag change.
+5. The source version is used when newer than the highest published stable version (e.g. `0.4.0` after `0.3.x`). Otherwise, the highest stable patch version is increased automatically. Major/minor releases require setting the source version deliberately. Prerelease versions are checked for duplicate commits but do not determine the next stable version.
 6. `npm publish --access public` uses Trusted Publishing. Provenance is recorded by npm.
 7. After a successful publish, the workflow **attempts** to write the published version back to `main` as a bot commit. Branch protection may prevent this, without undoing a successful npm release. Later releases still calculate versions from the npm registry.
 

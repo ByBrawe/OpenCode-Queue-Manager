@@ -2,6 +2,8 @@
 
 ## Next patch (manual release candidate; not published)
 
+- Check the full npm publication history for duplicate source commits and choose a version above the highest published stable version, rather than trusting a movable latest tag. Missing or malformed registry metadata stops the existing manual release workflow.
+
 - Match saved text-only admission receipts against both pending and delivered native payloads, including the absence of attachments. Protect Goal/GoalX identity markers even when other metadata is incomplete. Ambiguous receipts retain their local drafts for review.
 - Correct release documentation to reflect manual-only CI and npm publication; no new automated tests or workflow triggers.
 

@@ -2,7 +2,7 @@ import { readFile, writeFile, appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
-import { parseStableVersion, releaseVersionForCommit } from "../src/release/version.mjs";
+import { parseStableVersion, inspectPublishedVersions, releaseVersionForHistory } from "../src/release/version.mjs";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", timeout: 10000 });
 
@@ -36,7 +36,7 @@ async function main() {
     throw new Error("Release checkout does not match GITHUB_SHA.");
   }
   parseStableVersion(manifest.version);
-  const endpoint = "https://registry.npmjs.org/" + encodeURIComponent(manifest.name) + "/latest";
+  const endpoint = "https://registry.npmjs.org/" + encodeURIComponent(manifest.name);
   const response = await fetch(endpoint, {
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(20000),
@@ -44,16 +44,13 @@ async function main() {
   if (!response.ok && response.status !== 404) {
     throw new Error("Cannot check npm registry (" + response.status + "); not publishing.");
   }
-  const latest = response.status === 404 ? null : await response.json();
-  if (response.status !== 404) {
-    if (!latest || typeof latest !== "object" || Array.isArray(latest) || latest.name !== manifest.name) {
-      throw new Error("Unexpected package metadata returned by npm registry.");
-    }
-    parseStableVersion(latest.version);
-  }
-  const next = releaseVersionForCommit(manifest.version, latest, sha);
+  const history = response.status === 404 ? null : inspectPublishedVersions(await response.json(), manifest.name);
+  const next = releaseVersionForHistory(manifest.version, history, sha);
   const output = process.env.GITHUB_OUTPUT;
-  if (next === null || isPublishedSyncCommit(manifest, latest, sha)) {
+  // Sync-only children can refer to any published version, even when a
+  // maintainer moved latest to another version after the publication.
+  const synced = history?.published.find(item => item.version === manifest.version && item.releaseCommit === manifest.releaseCommit);
+  if (next === null || isPublishedSyncCommit(manifest, synced, sha)) {
     console.log("Commit already published on npm. Skipping duplicate release.");
     if (output) await appendFile(output, "publish=false\n");
     return;
