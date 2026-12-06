@@ -1,6 +1,8 @@
 # Changelog
 
-## Next patch (manual release candidate; not published)
+## 0.4.0 (unpublished source candidate)
+
+Version metadata is staged for the next manual release. Confirm the registry version, official GUI build and real OpenCode Desktop/TUI behavior before publication.
 
 - Check the full npm publication history for duplicate source commits and choose a version above the highest published stable version, rather than trusting a movable latest tag. Missing or malformed registry metadata stops the existing manual release workflow.
 

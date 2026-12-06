@@ -1,6 +1,6 @@
 {
   "name": "@bybrawe/opencode-queue-manager",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "description": "OpenCode v2 Desktop and TUI prompt queue manager: batch tasks, reorder drafts by drag-and-drop, 20-language Desktop interface and safe plugin installer.",
   "type": "module",
   "license": "MIT",
