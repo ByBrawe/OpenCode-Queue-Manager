@@ -1,6 +1,9 @@
 # Changelog
 
-## Next patch (automatically published)
+## Next patch (manual release candidate; not published)
+
+- Match saved text-only admission receipts against both pending and delivered native payloads, including the absence of attachments. Protect Goal/GoalX identity markers even when other metadata is incomplete. Ambiguous receipts retain their local drafts for review.
+- Correct release documentation to reflect manual-only CI and npm publication; no new automated tests or workflow triggers.
 
 - Localized OpenCode v2 Desktop Queue Manager in 20 languages with a user-selectable, globally persisted language override, automatic host-locale detection, and RTL layout for Arabic and Persian.
 - Localized 60 key UI and safety texts per language, including draft/reorder actions, confirmations and an expandable features overview. Uncommon error diagnostics may fall back to English.
@@ -23,14 +26,14 @@
 - Updated `doctor` to check both the config file and official `opencode plugin list` output, with a clear suggested installation action.
 - Added regression tests and Windows troubleshooting instructions.
 
-## 0.3.0 (source, automated npm publishing enabled)
+## 0.3.0 (historical source release; automatic publishing since retired)
 
 - Added a cross-platform CLI (`opencode-queue-manager`) to install, inspect, update and uninstall the plugin.
 - Added an explicit opt-in installer/uninstaller for the official npm-distributed OpenCode v2 CLI (`install-opencode` / `uninstall-opencode --yes`); does not affect the Desktop app.
 - Added Desktop-only configuration fallback with JSONC-safe changes, preservation of other plugins, and timestamped backups.
 - Introduced a supported-host registry for future adapters while documenting that DeepSeek and other LLMs are model providers.
 - Added bilingual documentation, more examples, safety notes, an optional SEO-friendly GitHub Pages site, and release instructions.
-- **Enabled automatic npm publishing:** the main-branch OIDC workflow verifies builds and tests, checks the npm registry, assigns a non-duplicate release version and publishes without npm tokens or manual commands.
+- Historically introduced OIDC publishing with automatic main-branch triggers. Current CI and npm publication are manual-only; see the current release guide.
 - No real OpenCode Desktop app integration testing is claimed.
 
 ## 0.2.1

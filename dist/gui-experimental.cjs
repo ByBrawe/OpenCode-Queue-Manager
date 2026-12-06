@@ -218,7 +218,7 @@ function isCancelableUserPrompt(item) {
       !Number.isFinite(item.time.created) || item.time.created < 0 || item.time.created > 8.64e15) return false;
   // Older/reconstructed native payloads may omit plugin metadata. Known
   // dedicated Goal/Loop admission ID namespaces are also protected.
-  if (/^msg_(?:loop|goal)(?:_|$)/i.test(item.id)) return false;
+  if (/^msg_(?:loop|goalx?)(?:_|$)/i.test(item.id)) return false;
   if (typeof item.payload?.text !== "string") return false;
   return userMetadataAllowed(item.payload.metadata);
 }
@@ -228,10 +228,10 @@ function isCancelableUserPrompt(item) {
 function userMetadataAllowed(metadata) {
   if (metadata != null && (typeof metadata !== "object" || Array.isArray(metadata))) return false;
   // OpenCode 2.4.4's own /goal uses a user prompt for attached files/agents/skills.
-  if (metadata?.source === "goal") return false;
+  if (metadata?.source === "goal" || (metadata && Object.hasOwn(metadata, "goalID"))) return false;
   // Native Automation inputs carry this host-owned marker in SDK 2.4.4.
   if (metadata && Object.hasOwn(metadata, "automation")) return false;
-  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goal)(?:_|$)/.test(key));
+  return !metadata || !Object.keys(metadata).some((key) => /^opencode_(?:loop|goalx?)(?:_|$)/i.test(key));
 }
 
 
@@ -349,13 +349,25 @@ function assertNativeMutationResponse(response) {
   }
   return response;
 }
+// Queue Manager sends text-only drafts. A matching ID and text alone are
+// insufficient if a host hook or a reused native item added attachments.
+// Only the current SDK's optional empty arrays are equivalent to absence.
+function matchesTextOnlyAdmission(payload, reservation) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
+      payload.text !== reservation.text ||
+      !userMetadataAllowed(payload.metadata) ||
+      !payload.metadata || !Object.hasOwn(payload.metadata, "opencode_queue_manager_admission") ||
+      payload.metadata.opencode_queue_manager_admission !== reservation.id) return false;
+  return ["files", "agents", "skills"].every(key =>
+    payload[key] === undefined || (Array.isArray(payload[key]) && payload[key].length === 0));
+}
+
 function matchesQueueAdmission(response, reservation) {
   assertNativeMutationResponse(response);
   const item=response?.data??response;
   return validQueueAdmission(reservation) && isCancelableUserPrompt(item) &&
     item.id===reservation.id && item.sessionID===reservation.sessionID &&
-    item.payload.text===reservation.text &&
-    item.payload.metadata?.opencode_queue_manager_admission===reservation.id;
+    matchesTextOnlyAdmission(item.payload, reservation);
 }
 
 /**
@@ -441,9 +453,7 @@ async function findQueueAdmission(client, reservation, options = {}) {
     assertNativeMutationResponse(response);
     const message=response?.data??response;
     if (message?.id!==saved.id || (message.sessionID!==undefined && message.sessionID!==saved.sessionID) ||
-        message.type!=="user" || message.text!==saved.text ||
-        !userMetadataAllowed(message.metadata) ||
-        message.metadata?.opencode_queue_manager_admission!==saved.id) {
+        message.type!=="user" || !matchesTextOnlyAdmission(message, saved)) {
       throw new Error("Reserved ID belongs to an unexpected delivered message.");
     }
     return true;
