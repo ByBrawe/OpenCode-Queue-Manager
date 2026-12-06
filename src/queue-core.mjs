@@ -206,6 +206,10 @@ export function assertNativeInbox(response, sessionID) {
 export function isCancelableUserPrompt(item) {
   if (item?.type !== "user" || item.delivery !== "queue") return false;
   if (typeof item.id !== "string" || !item.id || typeof item.sessionID !== "string" || !item.sessionID) return false;
+  // OpenCode 2.4.4's enqueued identity includes a numeric creation time.
+  // Without it a reused message ID could authorize cancelling a newer item.
+  if (!item.time || typeof item.time !== "object" || Array.isArray(item.time) ||
+      !Number.isFinite(item.time.created) || item.time.created < 0 || item.time.created > 8.64e15) return false;
   // Older/reconstructed native payloads may omit plugin metadata. Known
   // dedicated Goal/Loop admission ID namespaces are also protected.
   if (/^msg_(?:loop|goal)(?:_|$)/i.test(item.id)) return false;
@@ -226,12 +230,13 @@ function userMetadataAllowed(metadata) {
 
 
 /** Only cancel an item that still matches the user's confirmed snapshot.
- * A reused ID, changed attachments/text or a newly protected item is not
+ * A reused ID with a different creation time, changed attachments/text or a newly protected item is not
  * authorization to cancel. Conservative on serialization/shape changes.
  */
 export function sameCancelablePrompt(expected, live) {
   if (!isCancelableUserPrompt(expected) || !isCancelableUserPrompt(live) ||
-      expected.id !== live.id || expected.sessionID !== live.sessionID) return false;
+      expected.id !== live.id || expected.sessionID !== live.sessionID ||
+      expected.time.created !== live.time.created) return false;
   try { return JSON.stringify(expected.payload) === JSON.stringify(live.payload); }
   catch { return false; }
 }
@@ -242,7 +247,7 @@ export function snapshotCancelablePrompts(items) {
   for (const item of items) {
     if (!isCancelableUserPrompt(item)) continue;
     try {
-      const snapshot=JSON.parse(JSON.stringify({id:item.id,sessionID:item.sessionID,type:item.type,delivery:item.delivery,payload:item.payload}));
+      const snapshot=JSON.parse(JSON.stringify({id:item.id,sessionID:item.sessionID,type:item.type,delivery:item.delivery,time:{created:item.time.created},payload:item.payload}));
       if (sameCancelablePrompt(snapshot,item)) snapshots.push(snapshot);
     } catch { /* Unserializable work is not a safe cancellation target. */ }
   }
