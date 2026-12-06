@@ -62,7 +62,7 @@
   "bin": {
     "opencode-queue-manager": "./bin/opencode-queue-manager.mjs"
   },
-  "releaseCommit": "fed73d43f42392e553a9a032e1a88f99bbdfe50a",
+  "releaseCommit": "a8793b5014fc2e3cc4e75ad97b884027d1cc5b6e",
   "devDependencies": {
     "solid-js": "^1.9.12",
     "vite": "^7.3.7",
